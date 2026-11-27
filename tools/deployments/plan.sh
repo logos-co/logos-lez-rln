@@ -5,6 +5,7 @@
 #   bash plan.sh --secret-file <file> --name <deployment> --reference <network> \
 #                --sequencer <url> --registry <label>[:<min rate>:<max rate>] \
 #                [--registry ...] [--payer-key-file <file>] [--outdir <dir>]
+#   bash plan.sh --env-file <file> --name ... (in place of the two key files)
 #
 # The ids are a function of three things: the deployment secret (a file of 64
 # hex characters, `openssl rand -hex 32`), the deployment's name, and each
@@ -18,6 +19,10 @@
 # itself, not a secret to derive from. Without it the payer is one more key
 # of the deployment secret. No id depends on the payer, so the same ids come
 # out with or without it; the plan only names another account to fund.
+#
+# One file instead: --env-file holds both values, as LEZ_RLN_DEPLOY_SECRET
+# and, optional, LEZ_RLN_PAYER_KEY (env-file.sh). It is read as text, never
+# sourced, and takes the place of both flags.
 #
 # Writes, under <outdir> (default: this repo's deployments/):
 #
@@ -48,15 +53,17 @@
 # under every name, so do not fund it on two chains.
 set -euo pipefail
 
-usage(){ echo "usage: plan.sh --secret-file <file> --name <deployment> --reference <network> --sequencer <url> --registry <label>[:<min>:<max>] [--registry ...] [--payer-key-file <file>] [--outdir <dir>]" >&2; }
+usage(){ echo "usage: plan.sh (--secret-file <file> [--payer-key-file <file>] | --env-file <file>) --name <deployment> --reference <network> --sequencer <url> --registry <label>[:<min>:<max>] [--registry ...] [--outdir <dir>]" >&2; }
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"                    # logos-lez-rln root
 LEZ="$REPO/lez-rln"
-SECRET=""; PAYER_KEY=""; NAME=""; REFERENCE=""; SEQUENCER=""; OUTROOT="$REPO/deployments"; REGISTRIES=()
+. "$HERE/env-file.sh"
+SECRET=""; PAYER_KEY=""; ENV_FILE=""; NAME=""; REFERENCE=""; SEQUENCER=""; OUTROOT="$REPO/deployments"; REGISTRIES=()
 while [ $# -gt 0 ]; do case "$1" in
   --secret-file) SECRET="$2"; shift 2;;
   --payer-key-file) PAYER_KEY="$2"; shift 2;;
+  --env-file) ENV_FILE="$2"; shift 2;;
   --name) NAME="$2"; shift 2;;
   --reference) REFERENCE="$2"; shift 2;;
   --sequencer) SEQUENCER="$2"; shift 2;;
@@ -65,6 +72,14 @@ while [ $# -gt 0 ]; do case "$1" in
   -h|--help) usage; exit 0;;
   *) echo "unknown arg: $1" >&2; exit 1;;
 esac; done
+ENVDIR=""; trap '[ -z "$ENVDIR" ] || rm -rf "$ENVDIR"' EXIT
+if [ -n "$ENV_FILE" ]; then
+  [ -z "$SECRET" ] && [ -z "$PAYER_KEY" ] || { echo "plan: FAIL: --env-file holds both secrets; give it without --secret-file and --payer-key-file" >&2; exit 1; }
+  ENVDIR=$(mktemp -d)
+  secrets_from_env_file plan "$ENV_FILE" "$ENVDIR"
+  SECRET="$ENVDIR/deploy.secret"
+  [ ! -f "$ENVDIR/payer.key" ] || PAYER_KEY="$ENVDIR/payer.key"
+fi
 [ -n "$SECRET" ] && [ -n "$NAME" ] && [ -n "$REFERENCE" ] && [ -n "$SEQUENCER" ] && [ ${#REGISTRIES[@]} -gt 0 ] || { usage; exit 1; }
 [ -f "$SECRET" ] || { echo "plan: FAIL: no secret file at $SECRET (make one: (umask 077; openssl rand -hex 32 > $SECRET))" >&2; exit 1; }
 if [ -n "$PAYER_KEY" ]; then
@@ -91,6 +106,7 @@ if [ -n "$PAYER_KEY" ]; then
   PAYER_KEY="$(cd "$(dirname "$PAYER_KEY")" && pwd)/$(basename "$PAYER_KEY")"
   export LEZ_RLN_PAYER_KEY_FILE="$PAYER_KEY"
   PAYER_NOTE="the key in $PAYER_KEY"
+  [ -z "$ENV_FILE" ] || PAYER_NOTE="LEZ_RLN_PAYER_KEY of $ENV_FILE"
 fi
 ARGS=(); for r in "${REGISTRIES[@]}"; do ARGS+=(--registry "$r"); done
 export DYLD_FRAMEWORK_PATH="${DYLD_FRAMEWORK_PATH:-/Library/Developer/CommandLineTools/Library/Frameworks}"
@@ -128,4 +144,6 @@ echo "plan: fund at genesis      public key $(jq -r .payer_public_key "$PLAN_DIR
 if jq -e '.registration_image_id == null' "$PLAN_DIR/plan.json" >/dev/null; then
   echo "plan: no guest binaries found, so the plan holds a deploy to no particular image"
 fi
-echo "plan: DONE — $PLAN_DIR/plan.json; deploy with: bash $HERE/deploy.sh --plan-dir $PLAN_DIR --secret-file <file>${PAYER_KEY:+ --payer-key-file <file>}"
+KEYS_HINT="--secret-file <file>${PAYER_KEY:+ --payer-key-file <file>}"
+[ -z "$ENV_FILE" ] || KEYS_HINT="--env-file <file>"
+echo "plan: DONE — $PLAN_DIR/plan.json; deploy with: bash $HERE/deploy.sh --plan-dir $PLAN_DIR $KEYS_HINT"

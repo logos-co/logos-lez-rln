@@ -179,6 +179,65 @@ derives. The ids are the same either way; the plan only names another
 file to sign with. The two files must differ: the payer's key is stored in
 the deployed `storage.json`.
 
+**Or one env file.** `--env-file <file>` takes the place of both flags, on
+`plan.sh` and on `deploy.sh`:
+
+```bash
+# ~/secrets/testnet-x.env, mode 600
+LEZ_RLN_DEPLOY_SECRET=<64 hex>
+LEZ_RLN_PAYER_KEY=<64 hex>        # optional; leave the line out for the secret's own payer
+```
+
+```bash
+bash tools/deployments/plan.sh --env-file ~/secrets/testnet-x.env \
+     --name testnet-x --reference <network> --sequencer <url> \
+     --registry relay:100:600 --registry mix:20:100
+bash tools/deployments/deploy.sh --plan-dir deployments/testnet-x \
+     --env-file ~/secrets/testnet-x.env
+```
+
+The file is read as text and never sourced, so nothing in it runs, and other
+names in it are skipped (`tools/deployments/env-file.sh`). Refused: a value
+that is not 64 hex characters, a name given twice, a payer key equal to the
+secret, and a file its group or others can read. The values are not exported
+and are on no command line: each goes to an owner-only file in a temporary
+directory, which the tools read as they read the two key files and which is
+removed when the script exits. A script that is killed leaves that directory
+behind.
+
+**Handing a deployment to someone else.** Two things travel: the public plan
+and the env file. Both values in the file are random. The first is the
+deployment secret: the two program header keys, the owner and the treasuries
+derive from it. The second is the private key of the payer, an ordinary LEZ
+account, funded by the public key `plan.sh` prints:
+
+```bash
+(umask 077; set -C; printf 'LEZ_RLN_DEPLOY_SECRET=%s\nLEZ_RLN_PAYER_KEY=%s\n' \
+   "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > ~/secrets/testnet-x.env)
+```
+
+`set -C` refuses a file that exists: its payer may hold funds. The two
+values cannot be one, and the second line can be left out: the payer is then
+one more key of the secret, another account under each name.
+
+Plan with it, then send `deployments/<name>/plan.json` (public: these are the
+values to expect) and, over a private channel, the env file. The other side
+needs this repo at the same commit, the three tools built, and the guest
+binaries built as the top-level `README.md` says: they are not in the repo,
+and `plan.json` names their image ids. Then:
+
+```bash
+bash tools/deployments/deploy.sh --plan-dir deployments/<name> --env-file <file> --check
+bash tools/deployments/deploy.sh --plan-dir deployments/<name> --env-file <file>
+```
+
+The chain ends up holding that plan, or the run refuses before it sends
+anything: a `plan.json` the secret does not derive, other guest images, a
+planned account that holds something else, a payer that is not funded there.
+The registry parameters are the plan's, whatever their environment says. The
+`storage.json` a deploy writes is a key file (the payer, the owner, the
+treasuries): hand it on as carefully as the env file.
+
 **Where the ids come from.** Every key derives from the secret, the name and
 a role (`lez-rln/src/rln/deploy_keys.rs`). A program lives at the account its
 header key signs for, the registries' owner is another derived key, and a
