@@ -9,7 +9,7 @@ A **deployment** = one on-chain RLN instance, fully captured by two files:
 ```
 deployments/<name>/
   deployment.json   # tree_id + sequencer + both program ids + derived config + payer/treasury
-  storage.json      # the wallet (holds the payer's keypair); unencrypted, written by a v0.4 wallet
+  storage.json      # the wallet (holds the payer's keypair); unencrypted, written by a v0.4.0 wallet
 ```
 
 `deployment.json`:
@@ -26,8 +26,8 @@ deployments/<name>/
   "treasury_account": "<base58>",
   "min_rate_limit": 100,
   "max_rate_limit": 600,
-  "payer_public_key": "<64 hex>",
-  "treasury_public_key": "<64 hex>",
+  "payer_public_key": "<66 hex>",
+  "treasury_public_key": "<66 hex>",
   "owner_account": "<base58>",
   "tree_label": "<label>"
 }
@@ -68,8 +68,9 @@ One account, one balance, no holding to derive and nothing to claim first.
 
 That account is `payer_account`, and it must already hold native balance:
 **no program can mint native**, so it arrives at genesis (`mint_payer` prints the
-payer's id and public key; `dev.sh`'s `LEZ_RLN_GENESIS_FUND` takes the public
-key), over the L1 bridge, or by a transfer from something already funded
+payer's id and initial key, the key type byte `00` followed by the account's
+32-byte key commitment, 66 hex characters; `dev.sh`'s `LEZ_RLN_GENESIS_FUND`
+takes the initial key), over the L1 bridge, or by a transfer from something already funded
 (`fund_account`; an account that has never existed on chain is credited by
 `--to-public-key`). Budget roughly
 `rate_limit x price_per_unit + 6.5e8` per registration — the fee reserve dwarfs
@@ -170,14 +171,81 @@ transaction again. On a local chain pass its block time
 
 **Two files.** `--secret-file` is the deployment secret: the program header
 keys, the registries' owner and the treasuries derive from it, and with them
-every id. `--payer-key-file` is optional and holds the private key of the
-account that pays, 64 hex characters like the secret, but the key itself:
+every id. `--payer-key-file` is optional and holds the account secret of the
+account that pays, 64 hex characters like the secret, but the secret itself:
 nothing is derived from it, so it can be the key of an account that is
 already funded. Without it the payer is one more key the deployment secret
 derives. The ids are the same either way; the plan only names another
 `payer_account` / `payer_public_key` to fund, and `deploy.sh` needs the same
 file to sign with. The two files must differ: the payer's key is stored in
-the deployed `storage.json`.
+the deployed `storage.json`. The same 64 hex characters name a different
+account on each LEZ line, so a payer key file funded for a plan made on the
+v0.4.0-rc3 line is another, unfunded account here.
+
+**Ids differ between LEZ lines.** A plan made on this line (LEZ v0.4.0) for a
+secret, name and label gives other ids than the plan the v0.4.0-rc3 line gives
+for the same ones, because each line derives its keys and accounts with its
+own LEZ and builds its guest programs against it. A plan is only good on the
+line that made it.
+
+**Or one env file.** `--env-file <file>` takes the place of both flags, on
+`plan.sh` and on `deploy.sh`:
+
+```bash
+# ~/secrets/testnet-x.env, mode 600
+LEZ_RLN_DEPLOY_SECRET=<64 hex>
+LEZ_RLN_PAYER_KEY=<64 hex>        # optional; leave the line out for the secret's own payer
+```
+
+```bash
+bash tools/deployments/plan.sh --env-file ~/secrets/testnet-x.env \
+     --name testnet-x --reference <network> --sequencer <url> \
+     --registry relay:100:600 --registry mix:20:100
+bash tools/deployments/deploy.sh --plan-dir deployments/testnet-x \
+     --env-file ~/secrets/testnet-x.env
+```
+
+The file is read as text and never sourced, so nothing in it runs, and other
+names in it are skipped (`tools/deployments/env-file.sh`). Refused: a value
+that is not 64 hex characters, a name given twice, a payer key equal to the
+secret, and a file its group or others can read. The values are not exported
+and are on no command line: each goes to an owner-only file in a temporary
+directory, which the tools read as they read the two key files and which is
+removed when the script exits. A script that is killed leaves that directory
+behind.
+
+**Handing a deployment to someone else.** Two things travel: the public plan
+and the env file. Both values in the file are random. The first is the
+deployment secret: the two program header keys, the owner and the treasuries
+derive from it. The second is the account secret of the payer, an ordinary LEZ
+account, funded by the initial key `plan.sh` prints:
+
+```bash
+(umask 077; set -C; printf 'LEZ_RLN_DEPLOY_SECRET=%s\nLEZ_RLN_PAYER_KEY=%s\n' \
+   "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > ~/secrets/testnet-x.env)
+```
+
+`set -C` refuses a file that exists: its payer may hold funds. The two
+values cannot be one, and the second line can be left out: the payer is then
+one more key of the secret, another account under each name.
+
+Plan with it, then send `deployments/<name>/plan.json` (public: these are the
+values to expect) and, over a private channel, the env file. The other side
+needs this repo at the same commit, the three tools built, and the guest
+binaries built as the top-level `README.md` says: they are not in the repo,
+and `plan.json` names their image ids. Then:
+
+```bash
+bash tools/deployments/deploy.sh --plan-dir deployments/<name> --env-file <file> --check
+bash tools/deployments/deploy.sh --plan-dir deployments/<name> --env-file <file>
+```
+
+The chain ends up holding that plan, or the run refuses before it sends
+anything: a `plan.json` the secret does not derive, other guest images, a
+planned account that holds something else, a payer that is not funded there.
+The registry parameters are the plan's, whatever their environment says. The
+`storage.json` a deploy writes is a key file (the payer, the owner, the
+treasuries): hand it on as carefully as the env file.
 
 **Where the ids come from.** Every key derives from the secret, the name and
 a role (`lez-rln/src/rln/deploy_keys.rs`). A program lives at the account its
@@ -206,8 +274,8 @@ deployed there.
   `--check` first. A program fix after launch means a new name, new ids and a
   new preset.
 - *A header key signs only its own deploy.* The tools never use it for
-  anything else, and neither should you: a signature authorizes every actor on
-  the account for the whole transaction.
+  anything else, and neither should you: a signature authorizes the actors the
+  transaction declares as signers.
 - *Parameters are not part of the id.* Rate bounds, durations, price and
   treasury are in `plan.json`, and `deploy.sh` initializes with exactly those
   and reads them back; changing them does not change the id. A preset's rate
@@ -228,8 +296,9 @@ deployed there.
   account ids, PDAs or program addresses differently gives other ids.
   `deploy.sh` recomputes the plan with the build it runs and refuses a
   `plan.json` that differs.
-- *Funding.* The plan names a payer and its public key, for a genesis to
-  fund: the key in `--payer-key-file`, else one derived from the secret. Any
+- *Funding.* The plan names a payer and its initial key (the key type byte
+  `00` and the account's 32-byte key commitment, 66 hex characters), for a
+  genesis to fund: the key in `--payer-key-file`, else one derived from the secret. Any
   other funded account can pay instead: name it with `--payer` and give its
   key as a key file (`--payer-key-file`) or in a wallet (`--adopt-wallet`).
   No id depends on who pays, and `deploy.sh` refuses a payer it holds no key
