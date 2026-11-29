@@ -6,6 +6,7 @@
 #                  [--payer-key-file <file>] [--payer <account-id>]
 #                  [--adopt-wallet <storage.json>] [--check] [--allow-image-change]
 #                  [--poll-interval <duration>]
+#   bash deploy.sh --plan-dir <outdir>/<name> --env-file <file> ...
 #
 # Runs deploy_plan in a throwaway wallet home: it recomputes the plan from the
 # secret and refuses a plan.json these keys do not derive, checks every
@@ -22,13 +23,18 @@
 # plan sends nothing.
 #
 # Who pays. By default plan.json's payer_account, funded at genesis by its
-# public key. Its key is the deployment secret's own payer key, unless the
-# plan was made with --payer-key-file: then pass the same file here (64 hex
-# characters, the payer's private key itself). To pay from another funded
+# initial key. Its secret is the deployment secret's own payer secret, unless
+# the plan was made with --payer-key-file: then pass the same file here (64 hex
+# characters, the payer's account secret itself). To pay from another funded
 # account, name it with --payer and give its key: as a key file
 # (--payer-key-file) or in a wallet that holds it (--adopt-wallet). A payer
 # this run has no key for is refused before anything is sent. No id depends
 # on the payer.
+#
+# One file instead of two. --env-file holds the deployment secret and,
+# optional, the payer's key, as LEZ_RLN_DEPLOY_SECRET and LEZ_RLN_PAYER_KEY
+# (env-file.sh). It is read as text, never sourced, and takes the place of
+# --secret-file and --payer-key-file: give the file the plan was made with.
 #
 # The code. plan.json records the image ids of the guest binaries it was made
 # beside, and a deploy of other binaries is refused: the ids would be the
@@ -43,17 +49,19 @@
 # The sequencer is plan.json's. LEE_WALLET_PASSWORD seals the wallet if set.
 set -euo pipefail
 
-usage(){ echo "usage: deploy.sh --plan-dir <outdir>/<name> --secret-file <file> [--payer-key-file <file>] [--payer <account-id>] [--adopt-wallet <storage.json>] [--check] [--allow-image-change] [--poll-interval <duration>]" >&2; }
+usage(){ echo "usage: deploy.sh --plan-dir <outdir>/<name> (--secret-file <file> [--payer-key-file <file>] | --env-file <file>) [--payer <account-id>] [--adopt-wallet <storage.json>] [--check] [--allow-image-change] [--poll-interval <duration>]" >&2; }
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"                    # logos-lez-rln root
 LEZ="$REPO/lez-rln"
-PLAN_DIR=""; SECRET=""; PAYER_KEY=""; PAYER=""; ADOPT=""; CHECK=""; IMAGES=""; POLL="30s"
+. "$HERE/env-file.sh"
+PLAN_DIR=""; SECRET=""; PAYER_KEY=""; ENV_FILE=""; PAYER=""; ADOPT=""; CHECK=""; IMAGES=""; POLL="30s"
 while [ $# -gt 0 ]; do case "$1" in
   --poll-interval) POLL="$2"; shift 2;;
   --plan-dir) PLAN_DIR="$2"; shift 2;;
   --secret-file) SECRET="$2"; shift 2;;
   --payer-key-file) PAYER_KEY="$2"; shift 2;;
+  --env-file) ENV_FILE="$2"; shift 2;;
   --payer) PAYER="$2"; shift 2;;
   --adopt-wallet) ADOPT="$2"; shift 2;;
   --check) CHECK="--check"; shift;;
@@ -61,6 +69,17 @@ while [ $# -gt 0 ]; do case "$1" in
   -h|--help) usage; exit 0;;
   *) echo "unknown arg: $1" >&2; exit 1;;
 esac; done
+WS=""; ENVDIR=""
+cleanup(){ [ -z "$WS" ] || rm -rf "$WS"; [ -z "$ENVDIR" ] || rm -rf "$ENVDIR"; }
+trap cleanup EXIT
+PAYER_KEY_NOTE=""
+if [ -n "$ENV_FILE" ]; then
+  [ -z "$SECRET" ] && [ -z "$PAYER_KEY" ] || { echo "deploy: FAIL: --env-file holds both secrets; give it without --secret-file and --payer-key-file" >&2; exit 1; }
+  ENVDIR=$(mktemp -d)
+  secrets_from_env_file deploy "$ENV_FILE" "$ENVDIR"
+  SECRET="$ENVDIR/deploy.secret"
+  if [ -f "$ENVDIR/payer.key" ]; then PAYER_KEY="$ENVDIR/payer.key"; PAYER_KEY_NOTE=" (LEZ_RLN_PAYER_KEY of $ENV_FILE)"; fi
+fi
 [ -n "$PLAN_DIR" ] && [ -n "$SECRET" ] || { usage; exit 1; }
 [[ "$POLL" =~ ^[1-9][0-9]*(ms|s)$ ]] || { echo "deploy: FAIL: --poll-interval takes whole seconds or milliseconds (30s, 1s, 500ms): $POLL" >&2; exit 1; }
 PLAN="$PLAN_DIR/plan.json"
@@ -88,7 +107,7 @@ BIN_DIR="${LEZ_RLN_BIN_DIR:-$LEZ/target/release}"
 DEPLOY_BIN="$BIN_DIR/deploy_plan"
 for b in "$DEPLOY_BIN" "$BIN_DIR/derive_accounts"; do [ -x "$b" ] || { echo "deploy: FAIL: missing $b — build: (cd $LEZ && PYO3_PYTHON=\$(command -v python3) cargo build --release --bin deploy_plan --bin derive_accounts)" >&2; exit 1; }; done
 
-WS=$(mktemp -d); trap 'rm -rf "$WS"' EXIT
+WS=$(mktemp -d)
 if [ -n "$ADOPT" ]; then
   [ -f "$ADOPT" ] || { echo "deploy: FAIL: adopt wallet not found: $ADOPT" >&2; exit 1; }
   cp "$ADOPT" "$WS/storage.json"; echo "deploy: adopting wallet $ADOPT"
@@ -96,7 +115,13 @@ fi
 # The wallet config provision.sh writes; see there for each field.
 jq -n --arg s "$SEQUENCER" --arg p "$POLL" '{sequencer_addr:$s, sequencer:{sequencer_addr:$s}, sequencers:[{sequencer_addr:$s}], seq_poll_timeout:$p, seq_tx_poll_max_blocks:15, seq_poll_max_retries:10, seq_block_poll_max_amount:100, gas_limit:10000000, multi_sequencer_client_config:{distribution_limit:1, calibration_limit:3}}' > "$WS/wallet_config.json"
 
-echo "deploy: deployment=$NAME sequencer=$SEQUENCER payer=$PAYER${PAYER_KEY:+ (key file $PAYER_KEY)}"
+[ -n "$PAYER_KEY_NOTE" ] || PAYER_KEY_NOTE="${PAYER_KEY:+ (key file $PAYER_KEY)}"
+echo "deploy: deployment=$NAME sequencer=$SEQUENCER payer=$PAYER$PAYER_KEY_NOTE"
+# The executor needs the r0vm that matches risc0-zkvm (3.1.0); a machine whose
+# default r0vm is older names the newer one in RISC0_SERVER_PATH. Looked up
+# before HOME moves to the throwaway wallet.
+R0VM_310="$(ls -d "$HOME"/.risc0/extensions/v3.1.0-cargo-risczero-*/r0vm 2>/dev/null | head -n 1 || true)"
+[ -n "${RISC0_SERVER_PATH:-}" ] || [ -z "$R0VM_310" ] || export RISC0_SERVER_PATH="$R0VM_310"
 export HOME="$WS" LEE_WALLET_HOME_DIR="$WS"
 export LEE_WALLET_PASSWORD="${LEE_WALLET_PASSWORD:-}"
 export LEZ_RLN_DEPLOY_SECRET_FILE="$SECRET" LEZ_RLN_PAYER="$PAYER" RISC0_DEV_MODE=1
