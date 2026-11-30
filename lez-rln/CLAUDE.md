@@ -1,11 +1,15 @@
 # lez-rln — non-obvious facts (LEZ v0.4.0 line)
 
 ## The LEZ pin is two tags
-- The host manifest, `dev.sh` (`LEZ_REF`) and `LEZ_TAG` name `v0.4.0-rc5`; the
+- The host manifest, `dev.sh` (`LEZ_REF`) and `LEZ_TAG` name `v0.4.1`; the
   guest manifest names `v0.4.0`, the tag the binaries in `docker/` and the
-  programs deployed from them were built from. `v0.4.0-rc5` is 15 commits past
-  `v0.4.0` (sequencer service, `core_ffi`, a zone-sdk bump), none of them in
-  `lee`, `lee_core`, `wallet`, `key_protocol`, `common` or `programs`.
+  programs deployed from them were built from. Between the two `lee_core`
+  differs in note encryption only, which no guest here uses.
+- v0.4.1 binds every signature to the zone (`getZoneId`, derived from the
+  channel id and the salted genesis). Tools and chain must both be v0.4.1 or
+  both be earlier: tools of an earlier tag are refused by a v0.4.1 chain
+  ("fails authentication: invalid signature"), these tools by an earlier chain
+  ("Method not found"). Ids do not depend on it.
 - `LEZ_TAG` goes into every plan as `"lez"` and `deploy_plan` compares it, so
   tools of one tag refuse a plan of the other although every id is the same.
   `plan.sh` with the same arguments writes the plan again under the new label.
