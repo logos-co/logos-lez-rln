@@ -259,9 +259,22 @@ is refused for it too. The payer, the reference and the sequencer are a run's
 own and are not on record, so the same deployment is planned for any chain
 and paid by any account.
 
-`expected/devnet-0.4.json` is the deployment the devnet holds, taken from the
-chain's read-back (`deployed.json`). To record another one, plan it once and
-keep the fields that must not move:
+`expected/devnet-0.4.json` is the testnet's deployment: the ids and program
+images the devnet holds, taken from that chain's read-back (`deployed.json`),
+with memberships active for 90 days. Plan it with the duration named:
+
+```bash
+LEZ_RLN_ACTIVE_DURATION_SECS=7776000 bash tools/deployments/plan.sh \
+     --env-file <file> --name devnet-0.4 --reference testnet \
+     --sequencer https://testnet.lez.logos.co/ \
+     --registry relay:100:600 --registry mix:20:100
+```
+
+`deploy.sh` takes the duration from the plan. The devnet's own two registries
+were initialized with 30 days and stay so: its plan is refused under this name.
+
+To record another deployment, plan it once and keep the fields that must not
+move:
 
 ```bash
 jq '{format: "lez-rln-expected-deployment", version: 1, name: .name,
