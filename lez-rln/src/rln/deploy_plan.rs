@@ -35,7 +35,7 @@ pub const PLAN_FORMAT: &str = "lez-rln-deployment-plan";
 pub const PLAN_VERSION: u64 = 1;
 /// The LEZ whose address derivation the plan's ids come from: the tag this
 /// crate builds against.
-pub const LEZ_TAG: &str = "v0.4.0-rc5";
+pub const LEZ_TAG: &str = "v0.4.1";
 
 /// A program's image id as risc0 prints a digest.
 pub fn hex_image_id(image_id: &ProgramId) -> String {

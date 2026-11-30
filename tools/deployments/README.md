@@ -188,6 +188,10 @@ for the same ones, because each line derives its keys and accounts with its
 own LEZ and builds its guest programs against it. A plan is only good on the
 line that made it.
 
+**The tools sign for LEZ v0.4.1 chains.** A chain of an earlier v0.4.0 tag has
+the same ids but refuses these tools with "Method not found", before anything
+is spent. `--check` only reads, and does not notice.
+
 **Or one env file.** `--env-file <file>` takes the place of both flags, on
 `plan.sh` and on `deploy.sh`:
 

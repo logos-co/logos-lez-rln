@@ -7,7 +7,7 @@ cd "$SCRIPT_DIR"
 # The tag of the logos-execution-zone git deps in lez-rln/Cargo.toml, which is
 # also LEZ_TAG in lez-rln/src/rln/deploy_plan.rs. The guest manifest keeps the
 # tag its deployed binaries were built from.
-LEZ_REF="v0.4.0-rc5"
+LEZ_REF="v0.4.1"
 LEZ_REPO="https://github.com/logos-blockchain/logos-execution-zone.git"
 # The source checkout is keyed by LEZ_REF so two checkouts of this repo on
 # different tags stop re-cloning over each other; it is immutable and shared.
