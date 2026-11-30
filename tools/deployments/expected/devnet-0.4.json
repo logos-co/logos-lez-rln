@@ -1,0 +1,47 @@
+{
+  "format": "lez-rln-expected-deployment",
+  "version": 1,
+  "name": "devnet-0.4",
+  "plan": {
+    "registration_program_id": "a59918a2ca602e2971da5a3479e34b7b5da5b71ad82fe1a6cab527e1db15a84c",
+    "registration_program_account": "C9RfpF5iMKB9i3CuLTJiw4SxQjZgnUZjLo4wx2nbKjMD",
+    "registration_image_id": "262b0bd06fe9ab637853b794312b18a0630ad94a3a7b2c08318affda266eb157",
+    "merkle_program_id": "62cdc436a2a48065402f2da8f0a75ec332dc9fc1ab53fca0ce6d291b1cd3c6eb",
+    "merkle_program_account": "7egwFHJdkckH7hMEWfNTEuq2fnTniWdGoJiF5c68xFcW",
+    "merkle_image_id": "884a9324a9073b9fba1fe5a88dcc69e017163f5d2572253c511b95921da2cc51",
+    "owner_account": "5noTGvYohj27tULWHnfH1bCKjK8D9ntK58A93s5trEYe",
+    "owner_public_key": "00203389f848340dc59efc52eeaed307ca8097daf11365a63447b102ffbdaa45ce",
+    "registries": [
+      {
+        "label": "relay",
+        "config_account": "GZFUHLEcsGeQFXHeKJGGGWXU1meq385vXGYqnQttW26P",
+        "config_account_hex": "e72240617cdefc92c4f7ec302bbc0127e74ea426ec5680fcea4ba3058071c834",
+        "tree_id": "1902c28c9b3e2072224c4c9954b524985da6f97ab591c4a036ecb47d6c1def55",
+        "tree_main_account": "Dpq6jRThnsZb2erBJDE3qP9kxFUiwmnCzCzrhNQzzNnA",
+        "treasury_account": "CVmgAGvNTTswYPc7XsC2xb5auvcvvm5Bp9FFmddP3BWk",
+        "treasury_public_key": "00059e8841057c7972e794256fbb282bb84fe0a8bbaaa1403965538a915f3b7da7",
+        "min_rate_limit": 100,
+        "max_rate_limit": 600,
+        "max_total_rate_limit": 1000000,
+        "price_per_unit": "10000",
+        "active_duration_secs": 2592000,
+        "grace_period_duration_secs": 604800
+      },
+      {
+        "label": "mix",
+        "config_account": "3eZZ7jwyqZkv3y2x6sYXfbTkn2jkYMMNzEbgTmAWsNi8",
+        "config_account_hex": "2756ac22cb2497e09aed09b7a9ff73d433b70218c9d0226291a1650ac23ea185",
+        "tree_id": "057fcf9427cb19fb7c0947136a9a9ef2099c32bbda7f14b44fc785882c3d629f",
+        "tree_main_account": "3xnZ8wjpEVQszn4XNsbrykqCZF3ofomtVoFAcfsx6gKA",
+        "treasury_account": "97nsgd687evoyJbDQA6n6F5xvZ9kYgbYQ8J6BW6DYBPF",
+        "treasury_public_key": "0017b969323ab33b8f14bba3d9fb0a1e8c90d9fde79048ea9155bc6188e0e0ef52",
+        "min_rate_limit": 20,
+        "max_rate_limit": 100,
+        "max_total_rate_limit": 1000000,
+        "price_per_unit": "10000",
+        "active_duration_secs": 2592000,
+        "grace_period_duration_secs": 604800
+      }
+    ]
+  }
+}

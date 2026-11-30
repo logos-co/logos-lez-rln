@@ -247,6 +247,32 @@ The registry parameters are the plan's, whatever their environment says. The
 `storage.json` a deploy writes is a key file (the payer, the owner, the
 treasuries): hand it on as carefully as the env file.
 
+**A deployment whose values are on record.** `tools/deployments/expected/<name>.json`
+states what a plan of that name must say, and both scripts hold a run to it:
+`plan.sh` before it writes anything, `deploy.sh` before it asks the chain
+anything (`tools/deployments/expected.sh`). A run that gives another program
+id, config account, tree id, owner, treasury, rate bound, price, duration or
+guest image is refused with every difference named: another secret, another
+label, a parameter changed by an argument or by a `LEZ_RLN_*` variable, guest
+binaries that are missing or are not the recorded ones. `--allow-image-change`
+is refused for it too. The payer, the reference and the sequencer are a run's
+own and are not on record, so the same deployment is planned for any chain
+and paid by any account.
+
+`expected/devnet-0.4.json` is the deployment the devnet holds, taken from the
+chain's read-back (`deployed.json`). To record another one, plan it once and
+keep the fields that must not move:
+
+```bash
+jq '{format: "lez-rln-expected-deployment", version: 1, name: .name,
+     plan: ({registration_program_id, registration_program_account, registration_image_id,
+             merkle_program_id, merkle_program_account, merkle_image_id,
+             owner_account, owner_public_key, registries})}' \
+   deployments/<name>/plan.json > tools/deployments/expected/<name>.json
+```
+
+A name with no file is planned and deployed unchecked.
+
 **Where the ids come from.** Every key derives from the secret, the name and
 a role (`lez-rln/src/rln/deploy_keys.rs`). A program lives at the account its
 header key signs for, the registries' owner is another derived key, and a
