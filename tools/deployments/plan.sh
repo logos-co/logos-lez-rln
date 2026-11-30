@@ -46,6 +46,8 @@
 #     guest binaries present when it was made, and deploy.sh refuses others.
 #   - The ids hold for a LEZ that derives addresses as the pinned one does
 #     (plan.json's `lez`).
+#   - A name with values on record (tools/deployments/expected/<name>.json)
+#     is planned only with exactly those: expected.sh.
 #
 # The name is part of every key the secret derives: give a rehearsal on
 # another chain another name, and it shares no account with the real
@@ -59,6 +61,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"                    # logos-lez-rln root
 LEZ="$REPO/lez-rln"
 . "$HERE/env-file.sh"
+. "$HERE/expected.sh"
 SECRET=""; PAYER_KEY=""; ENV_FILE=""; NAME=""; REFERENCE=""; SEQUENCER=""; OUTROOT="$REPO/deployments"; REGISTRIES=()
 while [ $# -gt 0 ]; do case "$1" in
   --secret-file) SECRET="$2"; shift 2;;
@@ -72,7 +75,7 @@ while [ $# -gt 0 ]; do case "$1" in
   -h|--help) usage; exit 0;;
   *) echo "unknown arg: $1" >&2; exit 1;;
 esac; done
-ENVDIR=""; trap '[ -z "$ENVDIR" ] || rm -rf "$ENVDIR"' EXIT
+ENVDIR=""; DRAFT=""; trap '[ -z "$ENVDIR" ] || rm -rf "$ENVDIR"; [ -z "$DRAFT" ] || rm -f "$DRAFT"' EXIT
 if [ -n "$ENV_FILE" ]; then
   [ -z "$SECRET" ] && [ -z "$PAYER_KEY" ] || { echo "plan: FAIL: --env-file holds both secrets; give it without --secret-file and --payer-key-file" >&2; exit 1; }
   ENVDIR=$(mktemp -d)
@@ -112,6 +115,10 @@ ARGS=(); for r in "${REGISTRIES[@]}"; do ARGS+=(--registry "$r"); done
 export DYLD_FRAMEWORK_PATH="${DYLD_FRAMEWORK_PATH:-/Library/Developer/CommandLineTools/Library/Frameworks}"
 # From lez-rln/, so the guest binaries are found and their image ids recorded.
 RAW=$(cd "$LEZ" && LEZ_RLN_DEPLOY_SECRET_FILE="$SECRET" LEZ_RLN_DEPLOY_NAME="$NAME" "$PLAN_BIN" "${ARGS[@]}")
+# Before anything is written: a deployment whose values are on record gets
+# exactly those, or no plan.
+DRAFT=$(mktemp); echo "$RAW" > "$DRAFT"
+expected_values_check plan "$NAME" "$DRAFT" || { echo "plan: nothing was written" >&2; exit 1; }
 
 SEQUENCER="${SEQUENCER%/}/"
 PLAN_DIR="$OUTROOT/$NAME"; mkdir -p "$PLAN_DIR"

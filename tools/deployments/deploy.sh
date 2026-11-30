@@ -55,6 +55,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"                    # logos-lez-rln root
 LEZ="$REPO/lez-rln"
 . "$HERE/env-file.sh"
+. "$HERE/expected.sh"
 PLAN_DIR=""; SECRET=""; PAYER_KEY=""; ENV_FILE=""; PAYER=""; ADOPT=""; CHECK=""; IMAGES=""; POLL="30s"
 while [ $# -gt 0 ]; do case "$1" in
   --poll-interval) POLL="$2"; shift 2;;
@@ -98,6 +99,13 @@ SECRET="$(cd "$(dirname "$SECRET")" && pwd)/$(basename "$SECRET")"
 OUTROOT="$(dirname "$PLAN_DIR")"
 NAME=$(jq -re .name "$PLAN"); SEQUENCER=$(jq -re .sequencer "$PLAN")
 [ "$(basename "$PLAN_DIR")" = "$NAME" ] || { echo "deploy: FAIL: $PLAN is the plan of '$NAME', not of $(basename "$PLAN_DIR")" >&2; exit 1; }
+# A plan made by other tools or from another secret stops here, before the
+# chain is asked anything.
+expected_values_check deploy "$NAME" "$PLAN" || { echo "deploy: nothing was sent" >&2; exit 1; }
+EXPECTED=$(expected_values_file "$NAME")
+if [ -n "$IMAGES" ] && [ -n "$EXPECTED" ] && jq -e '.plan | has("registration_image_id") or has("merkle_image_id")' "$EXPECTED" >/dev/null; then
+  echo "deploy: FAIL: --allow-image-change, but $EXPECTED fixes the image ids of deployment '$NAME'" >&2; exit 1
+fi
 if [ -n "$PAYER" ] && [ -z "$ADOPT" ] && [ -z "$PAYER_KEY" ]; then
   echo "deploy: FAIL: --payer names an account this run holds no key for; give its key with --payer-key-file, or a wallet that holds it with --adopt-wallet" >&2; exit 1
 fi
