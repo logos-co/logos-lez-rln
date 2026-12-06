@@ -3,10 +3,9 @@
 //! A public transaction runs one zkVM session per message delivered to a
 //! guest actor, and its gas (`fee_core::market::MAX_GAS_EXEC = 10M`, one gas
 //! per cycle) is the SUM over every session of every program the message
-//! tree reaches. This harness replays the transactions that matter — merkle
-//! Initialize (through `InitializeMerkleTree`), a full `Register` (whose
-//! merkle Insert is the Poseidon-heavy session) and a `Slash` (the tightest
-//! one) — one session at a time, framing each delivery with
+//! tree reaches. This harness replays the membership transactions —
+//! `Register`, `Slash` (the one that hashes: the identity secret), `Extend`
+//! and `Erase` — one session at a time, framing each delivery with
 //! `Program::write_receive_input` exactly as lee does, and prints every
 //! session's cycles next to the whole-transaction count lee's own metering
 //! reports for the same transaction.
@@ -16,8 +15,8 @@
 //! RISC0_DEV_MODE=1 cargo test --release --features rc5-state-tests \
 //!   cycle_harness -- --nocapture
 //! ```
-//! `execute()` never proves, so dev mode is optional. The `.bin`s must be
-//! staged (see `lez-rln/CLAUDE.md`); if they are absent the tests fail.
+//! `execute()` never proves, so dev mode is optional. The `.bin` must be
+//! staged (see `lez-rln/CLAUDE.md`); if it is absent the tests fail.
 
 #[cfg(all(test, feature = "rc5-state-tests"))]
 mod tests {
@@ -34,31 +33,19 @@ mod tests {
     use risc0_zkvm::{ExecutorEnv, default_executor};
 
     use crate::state_tests::fixtures::{
-        DEFAULT_ACTIVE_DURATION_SEC, DEFAULT_GRACE_PERIOD_DURATION_SEC,
-        DEFAULT_MAX_TOTAL_RATE_LIMIT, MERKLE_ID, REG_ID, TREE_ID, TestSetup, init_tree_tx,
-        load_merkle, load_registration, register, register_msg, register_tx, setup,
-        setup_config_only, slash_msg, slash_tx,
+        ACTIVE_MS, GENESIS_TIMESTAMP_MS, GRACE_MS, MAX_GAS_EXEC, REG_ID, TestSetup, erase_msg,
+        erase_tx, extend_msg, extend_tx, load_registration, register, register_msg, register_tx,
+        setup, slash_msg, slash_tx,
     };
 
     /// risc0's per-session limit; no single delivery may cross it.
     const SESSION_LIMIT: u64 = 1 << 25;
 
-    /// What rejects a transaction: the summed cycles of all its sessions.
-    const MAX_GAS_EXEC: u64 = 10_000_000;
-
-    /// Early-warning budget for the single heaviest session (the merkle
-    /// insert), below `MAX_GAS_EXEC` so a codegen or dependency change that
-    /// inflates cycles is caught with margin to react.
-    const SESSION_EARLY_WARNING: u64 = 9_000_000;
-
     fn programs() -> HashMap<AccountId, Program> {
-        HashMap::from([
-            (
-                REG_ID,
-                load_registration().expect("registration .bin staged"),
-            ),
-            (MERKLE_ID, load_merkle().expect("merkle .bin staged")),
-        ])
+        HashMap::from([(
+            REG_ID,
+            load_registration().expect("registration .bin staged"),
+        )])
     }
 
     /// One zkVM session delivering `input`, under the session limit.
@@ -98,11 +85,6 @@ mod tests {
             return;
         }
         let program = &programs[&to.program_account_id];
-        let name = if to.program_account_id == REG_ID {
-            "registration"
-        } else {
-            "merkle"
-        };
         let input = ReceiveInput {
             receiver: to,
             from,
@@ -111,7 +93,7 @@ mod tests {
             message,
         };
         let (cycles, transition) = session(program, &input);
-        log.push((format!("{name} @{}", short(&to.account_id)), cycles));
+        log.push((format!("registration @{}", short(&to.account_id)), cycles));
         if let Some(post) = transition.response.post_state {
             states.insert(to, post);
         }
@@ -230,70 +212,80 @@ mod tests {
         log
     }
 
-    #[test]
-    fn merkle_initialize_cycles_under_budget() {
-        let setup = setup_config_only(
-            DEFAULT_MAX_TOTAL_RATE_LIMIT,
-            DEFAULT_ACTIVE_DURATION_SEC,
-            DEFAULT_GRACE_PERIOD_DURATION_SEC,
-        )
-        .expect("guest .bins staged");
-        let tx = init_tree_tx(&setup.state, &TREE_ID, MERKLE_ID);
-        let log = measure("InitializeMerkleTree", &setup, &tx);
-        assert!(log.iter().any(|(w, _)| w.starts_with("merkle")));
-    }
-
-    #[test]
-    fn register_and_merkle_insert_cycles_under_budget() {
-        let setup: TestSetup = setup().expect("guest .bins staged");
-        let mut id_commitment = [0u8; 32];
-        id_commitment[0] = 0x42;
-        let tx = register_tx(&setup, register_msg(&setup, id_commitment, 100));
-        let log = measure("Register (incl. merkle Insert)", &setup, &tx);
-
-        let (_, insert) = log
-            .iter()
-            .rev()
-            .find(|(w, _)| w.starts_with("merkle"))
-            .expect("the register tree ends in a merkle insert");
-        assert!(
-            *insert < SESSION_EARLY_WARNING,
-            "merkle Insert {insert} cycles exceeds the early-warning budget \
-             {SESSION_EARLY_WARNING}"
-        );
-    }
-
-    /// Slash is the tightest transaction: the membership session hashes the
-    /// secret and the leaf, then the merkle Remove runs nine Poseidons.
-    #[test]
-    fn slash_cycles_under_budget() {
-        let mut setup: TestSetup = setup().expect("guest .bins staged");
+    /// A slashable identity: `id_commitment = Poseidon(secret)`.
+    fn slashable() -> ([u8; 32], [u8; 32]) {
         let mut secret = [0u8; 32];
         secret[0] = 0x42;
         let secret_fr = crate::fr_bytes::bytes_le_to_fr(&secret).expect("valid secret");
         let idc = crate::fr_bytes::fr_to_bytes_le(&rln::prelude::Hasher::<
             rln::prelude::PoseidonHash,
         >::hash_single(secret_fr));
+        (secret, idc)
+    }
+
+    /// Register: the config session (count, index, payment, event) and the
+    /// membership's init. Nothing hashes.
+    #[test]
+    fn register_cycles_under_budget() {
+        let setup: TestSetup = setup().expect("guest .bin staged");
+        let (_, idc) = slashable();
+        let tx = register_tx(&setup, register_msg(&setup, idc, 100));
+        let log = measure("Register", &setup, &tx);
+        assert_eq!(log.len(), 2, "config, membership");
+    }
+
+    /// Slash: the membership session hashes the identity secret, then the
+    /// config uncounts the member.
+    #[test]
+    fn slash_cycles_under_budget() {
+        let mut setup: TestSetup = setup().expect("guest .bin staged");
+        let (secret, idc) = slashable();
         register(&mut setup, idc, 100);
-        let tx = slash_tx(&setup.state, slash_msg(&setup.state, secret, idc));
-        let log = measure("Slash (incl. merkle Remove)", &setup, &tx);
-        assert_eq!(log.len(), 3, "membership, config, merkle");
+        let tx = slash_tx(&setup.state, slash_msg(secret, idc));
+        let log = measure("Slash", &setup, &tx);
+        assert_eq!(log.len(), 2, "membership, config");
+    }
+
+    /// Extend: the membership renews and asks the config to charge.
+    #[test]
+    fn extend_cycles_under_budget() {
+        let mut setup: TestSetup = setup().expect("guest .bin staged");
+        let (_, idc) = slashable();
+        register(&mut setup, idc, 100);
+        setup.now_ms = GENESIS_TIMESTAMP_MS + ACTIVE_MS + 1;
+        let tx = extend_tx(
+            &setup,
+            &setup.payer_key,
+            extend_msg(&setup, &setup.payer_id, idc),
+        );
+        let log = measure("Extend", &setup, &tx);
+        assert_eq!(log.len(), 2, "membership, config");
+    }
+
+    /// Erase: the membership clears itself and the config uncounts it.
+    #[test]
+    fn erase_cycles_under_budget() {
+        let mut setup: TestSetup = setup().expect("guest .bin staged");
+        let (_, idc) = slashable();
+        register(&mut setup, idc, 100);
+        setup.now_ms = GENESIS_TIMESTAMP_MS + ACTIVE_MS + GRACE_MS + 1;
+        let tx = erase_tx(&setup.state, erase_msg(&setup, idc));
+        let log = measure("Erase", &setup, &tx);
+        assert_eq!(log.len(), 2, "membership, config");
     }
 
     /// The deploy path uploads only the user ELF and re-attaches the
     /// protocol's kernel; the loader refuses a `.bin` whose kernel is anything
     /// but `V1COMPAT_ELF`. A staged `.bin` must pass that check as-is.
     #[test]
-    fn staged_bins_carry_the_canonical_kernel() {
-        for name in ["rln_registration", "incremental_merkle_tree"] {
-            let path = crate::state_tests::fixtures::guest_binary_dir().join(format!("{name}.bin"));
-            let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
-            let segments = crate::rln::client::deploy_segment_count(&bytes)
-                .unwrap_or_else(|e| panic!("{name}.bin is not deployable: {e}"));
-            println!(
-                "{name}.bin: {} B, {segments} deploy segment(s)",
-                bytes.len()
-            );
-        }
+    fn the_staged_bin_carries_the_canonical_kernel() {
+        let path = crate::state_tests::fixtures::guest_binary_dir().join("rln_registration.bin");
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+        let segments = crate::rln::client::deploy_segment_count(&bytes)
+            .unwrap_or_else(|e| panic!("rln_registration.bin is not deployable: {e}"));
+        println!(
+            "rln_registration.bin: {} B, {segments} deploy segment(s)",
+            bytes.len()
+        );
     }
 }

@@ -38,13 +38,6 @@ pub fn config_seed(tree_id: &[u8; 32]) -> [u8; 32] {
     combine_seeds(&[&label_seed("config"), tree_id])
 }
 
-/// Seed of a tree's main PDA, the account the merkle program keeps the tree
-/// at: `["main", tree_id]`. The registration program grants it to the merkle
-/// program on every message it sends the tree.
-pub fn main_seed(tree_id: &[u8; 32]) -> [u8; 32] {
-    combine_seeds(&[&label_seed("main"), tree_id])
-}
-
 /// Seed of a member's PDA: `["membership", tree_id, id_commitment]`.
 pub fn membership_seed(tree_id: &[u8; 32], id_commitment: &[u8; 32]) -> [u8; 32] {
     combine_seeds(&[&label_seed("membership"), tree_id, id_commitment])
@@ -78,14 +71,9 @@ mod tests {
             combine_seeds(&[&label_seed("config"), &tree_id])
         );
         assert_eq!(
-            main_seed(&tree_id),
-            combine_seeds(&[&label_seed("main"), &tree_id])
-        );
-        assert_eq!(
             membership_seed(&tree_id, &[1; 32]),
             combine_seeds(&[&label_seed("membership"), &tree_id, &[1; 32]])
         );
-        assert_ne!(config_seed(&tree_id), main_seed(&tree_id));
         assert_ne!(
             membership_seed(&tree_id, &[1; 32]),
             membership_seed(&tree_id, &[2; 32])

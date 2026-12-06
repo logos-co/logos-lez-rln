@@ -4,14 +4,14 @@
 #
 #   bash stage.sh <deployment_dir> <out_dir>
 #
-# A deployment is captured by tree_id + the two program ids + wallet
-# (storage.json). The program ids (registration_program_id, merkle_program_id)
-# are the header accounts run_setup deployed — recorded state, not derivable
-# from the guest binaries. config is a derived cache of (registration program
+# A deployment is captured by tree_id + the registration program id + wallet
+# (storage.json). The program id (registration_program_id) is the header
+# account run_setup deployed — recorded state, not derivable from the guest
+# binary. config is a derived cache of (registration program
 # id, tree_id); payer_account is a pointer into the wallet — the account that
 # signs a registration, pays its price in native, and pays its fee.
 # Emits storage.json.seed, wallet_config.json, {config,payer}_account.txt,
-# treasury_account.txt, env.sh (tree id, payer and both program ids), enforcing
+# treasury_account.txt, env.sh (tree id, payer and program id), enforcing
 # the wallet<->deployment binding so a mismatched wallet fails here, not at
 # runtime. Bash+jq (no Python) so every sim + the image build share it.
 # The consistency check (re-deriving config from the ids) is verify.sh.
@@ -31,14 +31,13 @@ field(){ jq -re ".$1 // empty" "$DESC" 2>/dev/null || fail "descriptor missing r
 
 NAME=$(field name); TREE=$(field tree_id); SEQ=$(field sequencer)
 CFG=$(field config_account); PAY=$(field payer_account); TREASURY=$(field treasury_account)
-REG=$(field registration_program_id); MRK=$(field merkle_program_id)
+REG=$(field registration_program_id)
 # A pre-native descriptor names payment_account/supply_holding/funding and no
 # payer_account, so `field payer_account` above already failed it — which is
 # what we want: its config account belongs to a program that no longer exists,
 # and every offset in it decodes to something plausible and wrong.
 [[ "$TREE" =~ ^[0-9a-f]{64}$ ]] || fail "tree_id must be 64 lowercase hex chars, got '$TREE'"
 [[ "$REG" =~ ^[0-9a-f]{64}$ ]] || fail "registration_program_id must be 64 lowercase hex chars, got '$REG'"
-[[ "$MRK" =~ ^[0-9a-f]{64}$ ]] || fail "merkle_program_id must be 64 lowercase hex chars, got '$MRK'"
 
 # Wallet schema — refuse a storage.json without the top-level 'key_chain.accounts'.
 jq -e 'has("ciphertext")' "$WALLET" >/dev/null 2>&1 \
@@ -69,9 +68,7 @@ jq '.last_synced_block = 0 | .synced_from_block = 0' "$WALLET" > "$OUT/storage.j
 # probes (default 100) when no statistics file exists — minutes against a slow
 # chain. One sequencer needs no leader election; 3 probes suffice.
 # gas_limit: the wallet's own default is 10,000,000, the block cap, and it is set
-# here so a change of default cannot lower it. A registration costs about
-# 9.1M — an on-chain merkle insert is one Poseidon compression, roughly
-# 902,000 cycles, per level of tree depth, and gas is cycles. A wallet that
+# here so a change of default cannot lower it. Gas is cycles. A wallet that
 # declares too little has its transaction refused for running out of gas, with
 # nothing in the reply naming the limit it hit. MAX_GAS_EXEC (10M) is the
 # ceiling the protocol enforces; declaring more is refused outright.
@@ -83,7 +80,6 @@ export LEE_WALLET_HOME_DIR="\$SCRIPT_DIR"
 export LEZ_RLN_TREE_ID_HEX=$TREE
 export LEZ_RLN_PAYER=$PAY
 export LEZ_RLN_REGISTRATION_PROGRAM_ID=$REG
-export LEZ_RLN_MERKLE_PROGRAM_ID=$MRK
 EOF
 
-echo "stage: OK  $NAME  tree=${TREE:0:8}…  reg=${REG:0:8}…  merkle=${MRK:0:8}…  config=$CFG  payer=$PAY  treasury=$TREASURY  -> $OUT"
+echo "stage: OK  $NAME  tree=${TREE:0:8}…  reg=${REG:0:8}…  config=$CFG  payer=$PAY  treasury=$TREASURY  -> $OUT"

@@ -6,11 +6,14 @@
 //! A handler sees its own actor's state and nothing else. What it needs from
 //! another actor it asks for by message: the config tells a membership to
 //! initialize itself, a membership tells the config to release or charge,
-//! the config tells the merkle program to insert or remove a leaf and the
-//! native program to move the price. Messages between the program's own
-//! actors are accepted only from the actor they must come from: nothing in
-//! the protocol stops a stranger from sending `InitMembership` or `Release`,
-//! so each handler checks `from` before it acts.
+//! and the config tells the native program to move the price. Messages
+//! between the program's own actors are accepted only from the actor they
+//! must come from: nothing in the protocol stops a stranger from sending
+//! `InitMembership` or `Release`, so each handler checks `from` before it acts.
+//!
+//! There is no tree on chain. The config assigns each registration the next
+//! leaf index, and the actor whose state an action changes emits its event
+//! (`rln_layouts::events`): readers rebuild the tree from those.
 //!
 //! The two one-shot writes (`Initialize`, `InitMembership`) are guarded by an
 //! empty pre-state: authorization says the sender may write the account, not
@@ -31,21 +34,22 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use lee_core::{
     account::{AccountId, Actor, ActorState},
     native_token,
-    program::{PdaSeed, ReceiveInput, Response, SyncMessage},
+    program::{PdaSeed, ProgramEvent, ReceiveInput, Response, SyncMessage},
 };
 use rln_layouts::{
-    ConfigState, MembershipState, MerkleMessage, Message, config_seed,
+    ConfigState, Erased, Extended, MembershipState, Message, Registered, RlnEvent, Slashed,
+    config_seed,
     exit::{
         EXIT_MEMBERSHIP_EXISTS, EXIT_MEMBERSHIP_MISSING, EXIT_NOT_EXPIRED,
-        EXIT_NOT_IN_GRACE_PERIOD, EXIT_RATE_LIMIT_FULL,
+        EXIT_NOT_IN_GRACE_PERIOD, EXIT_RATE_LIMIT_FULL, EXIT_TREE_FULL,
     },
-    is_expired, is_in_grace_period, main_seed, membership_seed, owner_tree_id, secs_to_millis,
+    is_expired, is_in_grace_period, membership_seed, owner_tree_id, secs_to_millis,
 };
 
 use crate::{
     ensure,
     hash::{hash_single, validate_field_element},
-    registration::{calculate_payment_amount, compute_registration_leaf, time_window},
+    registration::{calculate_payment_amount, time_window},
 };
 
 // ─── PDAs ──────────────────────────────────────────────────────────────
@@ -100,28 +104,12 @@ fn decode_membership(pre_state: &[u8], empty_msg: &str) -> MembershipState {
     MembershipState::try_from_slice(pre_state).expect("decode MembershipState")
 }
 
-// ─── outgoing messages ─────────────────────────────────────────────────
-
-/// Message the merkle program on the tree's main PDA, with the seed that
-/// grants the merkle program's actor there.
-///
-/// The callee is the config's stored `merkle_program_id` and the seed makes
-/// its program the tree's writer, so only the config actor ever issues this
-/// grant, and only after `require_receiver` proved it is the config.
-fn merkle_message(
-    input: &ReceiveInput,
-    config: &ConfigState,
-    tree_id: &[u8; 32],
-    msg: &MerkleMessage,
-) -> SyncMessage {
-    let seed = main_seed(tree_id);
-    let tree_main = pda(&input.receiver.program_account_id, seed);
-    SyncMessage::new(
-        Actor::new(tree_main, AccountId::new(config.merkle_program_id)),
-        msg,
-    )
-    .with_pda_seeds([PdaSeed::new(seed)])
+fn event(event: RlnEvent) -> ProgramEvent {
+    let (selector, data) = event.encode();
+    ProgramEvent { selector, data }
 }
+
+// ─── outgoing messages ─────────────────────────────────────────────────
 
 /// The grant over `payer`'s native balance, if this delivery holds one.
 ///
@@ -160,14 +148,13 @@ fn native_payment(
 /// Handle one delivered message.
 ///
 /// Entry messages reach the owner's account (`Initialize`), the config actor
-/// (`InitializeMerkleTree`, `Register`) or a membership actor (`Slash`,
-/// `Extend`, `Erase`); the rest travel between the program's own actors.
-/// Sync messages run in emission order, each to completion before the next.
+/// (`Register`) or a membership actor (`Slash`, `Extend`, `Erase`); the rest
+/// travel between the program's own actors. Sync messages run in emission
+/// order, each to completion before the next.
 pub fn handle_message(input: &ReceiveInput, msg: Message) -> Response {
     let pre_state: &[u8] = &input.pre_state;
     match msg {
         Message::Initialize {
-            merkle_program_id,
             tree_label,
             price_per_unit,
             treasury_account_id,
@@ -190,7 +177,6 @@ pub fn handle_message(input: &ReceiveInput, msg: Message) -> Response {
                     SyncMessage::new(
                         own_actor(input, seed),
                         &Message::Initialize {
-                            merkle_program_id,
                             tree_label,
                             price_per_unit,
                             treasury_account_id,
@@ -235,7 +221,6 @@ pub fn handle_message(input: &ReceiveInput, msg: Message) -> Response {
                 max_rate_limit
             );
             Response::set_state(encode(&ConfigState {
-                merkle_program_id,
                 tree_id,
                 price_per_unit,
                 treasury_account_id,
@@ -246,19 +231,8 @@ pub fn handle_message(input: &ReceiveInput, msg: Message) -> Response {
                 grace_period_duration_for_new_memberships_sec,
                 min_rate_limit,
                 max_rate_limit,
+                next_index: 0,
             }))
-        }
-        Message::InitializeMerkleTree { tree_id } => {
-            require_receiver(input, config_seed(&tree_id), "config");
-            let config = decode_config(pre_state);
-            // One-shot on the tree's side: the merkle program refuses a
-            // non-empty state, so a replay cannot reset a live tree.
-            Response::keep_state().send(merkle_message(
-                input,
-                &config,
-                &tree_id,
-                &MerkleMessage::Initialize,
-            ))
         }
         Message::Register {
             tree_id,
@@ -286,8 +260,13 @@ pub fn handle_message(input: &ReceiveInput, msg: Message) -> Response {
                 EXIT_RATE_LIMIT_FULL,
                 "Would exceed max total rate limit"
             );
+            ensure!(
+                config.has_leaf_left(),
+                EXIT_TREE_FULL,
+                "Every leaf index of the registry has been assigned"
+            );
             let amount = calculate_payment_amount(rate_limit, config.price_per_unit);
-            let leaf = compute_registration_leaf(&id_commitment, rate_limit);
+            let leaf_index = config.next_index;
             let membership = MembershipState {
                 rate_limit,
                 id_commitment,
@@ -296,17 +275,25 @@ pub fn handle_message(input: &ReceiveInput, msg: Message) -> Response {
                 )),
                 active_duration_sec: config.active_duration_for_new_memberships_sec,
                 grace_period_duration_sec: config.grace_period_duration_for_new_memberships_sec,
+                leaf_index,
+            };
+            let registered = Registered {
+                tree_id,
+                id_commitment,
+                rate_limit,
+                expiry_timestamp_ms: membership.expiry_timestamp_ms(),
+                leaf_index,
             };
             let treasury = config.treasury_account_id;
             config.total_registrations = config.total_registrations.saturating_add(1);
             config.current_total_rate_limit =
                 config.current_total_rate_limit.saturating_add(rate_limit);
+            config.next_index += 1;
 
-            // The membership write (the duplicate guard, cheap) runs before
-            // the tree insert (nine Poseidons), so a duplicate costs little.
-            // The tree picks the index (its `next_index`) and refuses a full
-            // tree; nothing here names one, so registrations built against
-            // the same tree state do not contend.
+            // The config's own state is the index's only source, so
+            // registrations against one config run one after another and each
+            // takes the next index. A duplicate fails in `InitMembership`,
+            // which reverts the whole transaction, index and event included.
             let membership_seed = membership_seed(&tree_id, &id_commitment);
             time_window(Response::set_state(encode(&config)), now_ms)
                 .send(native_payment(input, payer, treasury, amount))
@@ -320,17 +307,12 @@ pub fn handle_message(input: &ReceiveInput, msg: Message) -> Response {
                     )
                     .with_pda_seeds([PdaSeed::new(membership_seed)]),
                 )
-                .send(merkle_message(
-                    input,
-                    &config,
-                    &tree_id,
-                    &MerkleMessage::Insert { leaf },
-                ))
+                .event(event(RlnEvent::Registered(registered)))
         }
         // One-shot, and the only duplicate-registration guard: the membership
-        // PDA is derived from the id_commitment, and neither the register
-        // handler nor the merkle insert dedupes. Weaken this check and
-        // re-registering a commitment silently overwrites its membership.
+        // PDA is derived from the id_commitment, and the register handler does
+        // not dedupe. Weaken this check and re-registering a commitment
+        // silently overwrites its membership.
         Message::InitMembership { tree_id, state } => {
             require_receiver(
                 input,
@@ -354,7 +336,6 @@ pub fn handle_message(input: &ReceiveInput, msg: Message) -> Response {
             tree_id,
             id_commitment,
             identity_secret,
-            leaf_index,
         } => {
             require_receiver(
                 input,
@@ -374,24 +355,23 @@ pub fn handle_message(input: &ReceiveInput, msg: Message) -> Response {
                 membership.id_commitment == id_commitment,
                 "membership id_commitment mismatch"
             );
-            // `leaf_index` is a hint; the merkle program removes it only if
-            // it holds this membership's leaf, computed from the membership's
-            // own rate limit.
-            Response::set_state(ActorState::empty()).send(SyncMessage::new(
-                own_actor(input, config_seed(&tree_id)),
-                &Message::Release {
+            Response::set_state(ActorState::empty())
+                .send(SyncMessage::new(
+                    own_actor(input, config_seed(&tree_id)),
+                    &Message::Release {
+                        tree_id,
+                        id_commitment,
+                        rate_limit: membership.rate_limit,
+                    },
+                ))
+                .event(event(RlnEvent::Slashed(Slashed {
                     tree_id,
                     id_commitment,
-                    rate_limit: membership.rate_limit,
-                    leaf_index,
-                    leaf: compute_registration_leaf(&id_commitment, membership.rate_limit),
-                },
-            ))
+                })))
         }
         Message::Erase {
             tree_id,
             id_commitment,
-            leaf_index,
             now_ms,
         } => {
             require_receiver(
@@ -414,23 +394,24 @@ pub fn handle_message(input: &ReceiveInput, msg: Message) -> Response {
                 EXIT_NOT_EXPIRED,
                 "CannotEraseUnexpiredMembership: membership has not expired yet"
             );
-            time_window(Response::set_state(ActorState::empty()), now_ms).send(SyncMessage::new(
-                own_actor(input, config_seed(&tree_id)),
-                &Message::Release {
+            time_window(Response::set_state(ActorState::empty()), now_ms)
+                .send(SyncMessage::new(
+                    own_actor(input, config_seed(&tree_id)),
+                    &Message::Release {
+                        tree_id,
+                        id_commitment,
+                        rate_limit: membership.rate_limit,
+                    },
+                ))
+                .event(event(RlnEvent::Erased(Erased {
                     tree_id,
                     id_commitment,
-                    rate_limit: membership.rate_limit,
-                    leaf_index,
-                    leaf: compute_registration_leaf(&id_commitment, membership.rate_limit),
-                },
-            ))
+                })))
         }
         Message::Release {
             tree_id,
             id_commitment,
             rate_limit,
-            leaf_index,
-            leaf,
         } => {
             require_receiver(input, config_seed(&tree_id), "config");
             require_from(
@@ -443,15 +424,7 @@ pub fn handle_message(input: &ReceiveInput, msg: Message) -> Response {
             config.current_total_rate_limit =
                 config.current_total_rate_limit.saturating_sub(rate_limit);
             config.total_registrations = config.total_registrations.saturating_sub(1);
-            Response::set_state(encode(&config)).send(merkle_message(
-                input,
-                &config,
-                &tree_id,
-                &MerkleMessage::Remove {
-                    index: leaf_index,
-                    leaf,
-                },
-            ))
+            Response::set_state(encode(&config))
         }
         // Renewal is priced, not permissioned: the membership records no
         // owner and anyone may pay for anyone's renewal, but it costs what
@@ -492,19 +465,26 @@ pub fn handle_message(input: &ReceiveInput, msg: Message) -> Response {
                 .saturating_add(secs_to_millis(membership.grace_period_duration_sec))
                 .saturating_add(secs_to_millis(membership.active_duration_sec));
             let rate_limit = membership.rate_limit;
+            let extended = Extended {
+                tree_id,
+                id_commitment,
+                expiry_timestamp_ms: membership.expiry_timestamp_ms(),
+            };
             // The config makes the payment, so the payer's grant goes with it.
-            time_window(Response::set_state(encode(&membership)), now_ms).send(
-                SyncMessage::new(
-                    own_actor(input, config_seed(&tree_id)),
-                    &Message::ChargeRenewal {
-                        tree_id,
-                        id_commitment,
-                        rate_limit,
-                        payer,
-                    },
+            time_window(Response::set_state(encode(&membership)), now_ms)
+                .send(
+                    SyncMessage::new(
+                        own_actor(input, config_seed(&tree_id)),
+                        &Message::ChargeRenewal {
+                            tree_id,
+                            id_commitment,
+                            rate_limit,
+                            payer,
+                        },
+                    )
+                    .with_grants(payer_grant(input, payer)),
                 )
-                .with_grants(payer_grant(input, payer)),
-            )
+                .event(event(RlnEvent::Extended(extended)))
         }
         Message::ChargeRenewal {
             tree_id,
@@ -537,7 +517,7 @@ mod tests {
     use lee_core::native_token::{
         NATIVE_TOKEN_PROGRAM_ID, TransferError, decode_balance, encode_balance,
     };
-    use rln_layouts::CLOCK_CLAIM_TOLERANCE_MS;
+    use rln_layouts::{CLOCK_CLAIM_TOLERANCE_MS, LEAF_CAPACITY};
 
     use super::*;
 
@@ -546,7 +526,6 @@ mod tests {
     /// registry by.
     const OWNER: [u8; 32] = [0x66; 32];
     const LABEL: [u8; 32] = [0x77; 32];
-    const MERKLE: [u8; 32] = [0x22; 32];
     const TREASURY: [u8; 32] = [0x33; 32];
     const PAYER: [u8; 32] = [0x44; 32];
     const PAYER_BALANCE: u128 = 1_000_000;
@@ -557,6 +536,9 @@ mod tests {
     const RATE: u64 = 200;
     const MIN_RATE: u64 = 100;
     const MAX_RATE: u64 = 600;
+    /// The config's `next_index` in `config_state`: three earlier
+    /// registrations plus one erased.
+    const NEXT_INDEX: u64 = 4;
 
     fn registration_program() -> AccountId {
         AccountId::new([0x55; 32])
@@ -576,13 +558,6 @@ mod tests {
                 membership_seed(&TREE_ID, id_commitment),
             ),
             registration_program(),
-        )
-    }
-
-    fn tree_actor() -> Actor {
-        Actor::new(
-            pda(&registration_program(), main_seed(&TREE_ID)),
-            AccountId::new(MERKLE),
         )
     }
 
@@ -646,7 +621,6 @@ mod tests {
 
     fn config_state() -> ConfigState {
         ConfigState {
-            merkle_program_id: MERKLE,
             tree_id: TREE_ID,
             price_per_unit: PRICE,
             treasury_account_id: TREASURY,
@@ -657,6 +631,7 @@ mod tests {
             grace_period_duration_for_new_memberships_sec: GRACE_SEC,
             min_rate_limit: MIN_RATE,
             max_rate_limit: MAX_RATE,
+            next_index: NEXT_INDEX,
         }
     }
 
@@ -667,6 +642,7 @@ mod tests {
             grace_period_start_timestamp_ms: grace_start_ms,
             active_duration_sec: ACTIVE_SEC,
             grace_period_duration_sec: GRACE_SEC,
+            leaf_index: NEXT_INDEX,
         }
     }
 
@@ -727,16 +703,19 @@ mod tests {
     }
 
     fn initialize() -> Message {
+        initialize_with(MIN_RATE, MAX_RATE)
+    }
+
+    fn initialize_with(min_rate_limit: u64, max_rate_limit: u64) -> Message {
         Message::Initialize {
-            merkle_program_id: MERKLE,
             tree_label: LABEL,
             price_per_unit: PRICE,
             treasury_account_id: TREASURY,
             max_total_rate_limit: 1_000,
             active_duration_for_new_memberships_sec: ACTIVE_SEC,
             grace_period_duration_for_new_memberships_sec: GRACE_SEC,
-            min_rate_limit: MIN_RATE,
-            max_rate_limit: MAX_RATE,
+            min_rate_limit,
+            max_rate_limit,
         }
     }
 
@@ -748,10 +727,6 @@ mod tests {
             payer: PAYER,
             now_ms: NOW_MS,
         }
-    }
-
-    fn merkle_to_tree(msg: &MerkleMessage) -> SyncMessage {
-        SyncMessage::new(tree_actor(), msg).with_pda_seeds([PdaSeed::new(main_seed(&TREE_ID))])
     }
 
     /// The payment of a payer that signed.
@@ -772,6 +747,19 @@ mod tests {
             .clone()
             .expect("the handler wrote a state")
             .into_inner()
+    }
+
+    /// The events `response` carries, decoded.
+    fn events(response: &Response) -> Vec<RlnEvent> {
+        response
+            .events
+            .iter()
+            .map(|e| {
+                RlnEvent::decode(e.selector, &e.data)
+                    .expect("one of this program's selectors")
+                    .expect("well-formed event data")
+            })
+            .collect()
     }
 
     fn assert_window(response: &Response, now_ms: u64) {
@@ -803,6 +791,7 @@ mod tests {
             ]
         );
         assert!(response.async_messages.is_empty());
+        assert!(response.events.is_empty());
         assert_unbounded(&response);
     }
 
@@ -821,7 +810,7 @@ mod tests {
     }
 
     #[test]
-    fn initialize_forwarded_from_the_owner_writes_the_config() {
+    fn initialize_forwarded_from_the_owner_writes_the_config_at_leaf_zero() {
         let response = handle_message(
             &empty(owned_config_actor(), Some(owner_actor())),
             initialize(),
@@ -830,9 +819,11 @@ mod tests {
         expected.tree_id = owned_tree_id();
         expected.total_registrations = 0;
         expected.current_total_rate_limit = 0;
+        expected.next_index = 0;
         assert_eq!(post_state(&response), encode(&expected));
         assert!(response.sync_messages.is_empty());
         assert!(response.async_messages.is_empty());
+        assert!(response.events.is_empty());
         assert_unbounded(&response);
     }
 
@@ -869,33 +860,6 @@ mod tests {
         );
     }
 
-    fn initialize_with(min_rate_limit: u64, max_rate_limit: u64) -> Message {
-        let Message::Initialize {
-            merkle_program_id,
-            tree_label,
-            price_per_unit,
-            treasury_account_id,
-            max_total_rate_limit,
-            active_duration_for_new_memberships_sec,
-            grace_period_duration_for_new_memberships_sec,
-            ..
-        } = initialize()
-        else {
-            unreachable!()
-        };
-        Message::Initialize {
-            merkle_program_id,
-            tree_label,
-            price_per_unit,
-            treasury_account_id,
-            max_total_rate_limit,
-            active_duration_for_new_memberships_sec,
-            grace_period_duration_for_new_memberships_sec,
-            min_rate_limit,
-            max_rate_limit,
-        }
-    }
-
     #[test]
     #[should_panic(expected = "Min rate limit must be positive")]
     fn initialize_rejects_zero_min_rate() {
@@ -914,44 +878,10 @@ mod tests {
         );
     }
 
-    // ─── InitializeMerkleTree ──────────────────────────────────────────
-
-    #[test]
-    fn initialize_merkle_tree_grants_the_main_pda_to_the_stored_program() {
-        let response = handle_message(
-            &receive(config_actor(), None, &config_state()),
-            Message::InitializeMerkleTree { tree_id: TREE_ID },
-        );
-        assert_eq!(response.post_state, None);
-        assert_eq!(
-            response.sync_messages,
-            vec![merkle_to_tree(&MerkleMessage::Initialize)]
-        );
-    }
-
-    /// The seed is the only source of the grant the merkle program requires.
-    #[test]
-    fn the_tree_seed_grants_the_merkle_programs_actor() {
-        let config = receive(config_actor(), None, &config_state());
-        let response = handle_message(&config, Message::InitializeMerkleTree { tree_id: TREE_ID });
-        let tree = deliver(&config, &response.sync_messages[0], ActorState::empty());
-        assert!(tree.is_authorized());
-        let _ = crate::merkle_tree::handle_message(&tree, MerkleMessage::Initialize);
-    }
-
-    #[test]
-    #[should_panic(expected = "config not initialized")]
-    fn initialize_merkle_tree_needs_a_config() {
-        let _ = handle_message(
-            &empty(config_actor(), None),
-            Message::InitializeMerkleTree { tree_id: TREE_ID },
-        );
-    }
-
     // ─── Register ──────────────────────────────────────────────────────
 
     #[test]
-    fn register_counts_pays_inits_the_membership_then_inserts() {
+    fn register_counts_takes_the_next_leaf_pays_inits_the_membership_and_emits() {
         let response = handle_message(
             &paying(receive(config_actor(), None, &config_state())),
             register(RATE),
@@ -960,6 +890,7 @@ mod tests {
         let mut expected = config_state();
         expected.total_registrations += 1;
         expected.current_total_rate_limit += RATE;
+        expected.next_index = NEXT_INDEX + 1;
         assert_eq!(post_state(&response), encode(&expected));
         assert_window(&response, NOW_MS);
 
@@ -977,12 +908,21 @@ mod tests {
                     },
                 )
                 .with_pda_seeds([PdaSeed::new(seed)]),
-                merkle_to_tree(&MerkleMessage::Insert {
-                    leaf: compute_registration_leaf(&commitment(), RATE),
-                }),
             ]
         );
         assert!(response.async_messages.is_empty());
+        assert_eq!(
+            events(&response),
+            vec![RlnEvent::Registered(Registered {
+                tree_id: TREE_ID,
+                id_commitment: commitment(),
+                rate_limit: RATE,
+                expiry_timestamp_ms: NOW_MS
+                    + secs_to_millis(ACTIVE_SEC)
+                    + secs_to_millis(GRACE_SEC),
+                leaf_index: NEXT_INDEX,
+            })]
+        );
     }
 
     #[test]
@@ -1023,8 +963,33 @@ mod tests {
             let mut expected = roomy.clone();
             expected.total_registrations += 1;
             expected.current_total_rate_limit += rate;
+            expected.next_index += 1;
             assert_eq!(post_state(&response), encode(&expected));
         }
+    }
+
+    /// The last index a reader's tree has a slot for is still assigned.
+    #[test]
+    fn register_assigns_the_last_leaf_index() {
+        let last = ConfigState {
+            next_index: LEAF_CAPACITY - 1,
+            ..config_state()
+        };
+        let response = handle_message(&receive(config_actor(), None, &last), register(RATE));
+        let Some(RlnEvent::Registered(registered)) = events(&response).pop() else {
+            panic!("a registration emits Registered");
+        };
+        assert_eq!(registered.leaf_index, LEAF_CAPACITY - 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "exit 20: Every leaf index of the registry has been assigned")]
+    fn register_refuses_once_every_leaf_index_is_assigned() {
+        let full = ConfigState {
+            next_index: LEAF_CAPACITY,
+            ..config_state()
+        };
+        let _ = handle_message(&receive(config_actor(), None, &full), register(RATE));
     }
 
     #[test]
@@ -1110,6 +1075,7 @@ mod tests {
         );
         assert_eq!(post_state(&response), encode(&membership_state(7)));
         assert!(response.sync_messages.is_empty());
+        assert!(response.events.is_empty());
     }
 
     #[test]
@@ -1169,7 +1135,6 @@ mod tests {
                 tree_id: TREE_ID,
                 id_commitment: idc,
                 identity_secret: secret(),
-                leaf_index: 4,
             },
             idc,
         )
@@ -1182,8 +1147,16 @@ mod tests {
         }
     }
 
+    fn release(idc: [u8; 32]) -> Message {
+        Message::Release {
+            tree_id: TREE_ID,
+            id_commitment: idc,
+            rate_limit: RATE,
+        }
+    }
+
     #[test]
-    fn slash_clears_the_membership_and_asks_the_config_to_release() {
+    fn slash_clears_the_membership_asks_the_config_to_release_and_emits() {
         let (msg, idc) = slash();
         let response = handle_message(
             &receive(membership_actor(&idc), None, &member_with(idc, 7)),
@@ -1192,16 +1165,14 @@ mod tests {
         assert_eq!(post_state(&response), Vec::<u8>::new());
         assert_eq!(
             response.sync_messages,
-            vec![SyncMessage::new(
-                config_actor(),
-                &Message::Release {
-                    tree_id: TREE_ID,
-                    id_commitment: idc,
-                    rate_limit: RATE,
-                    leaf_index: 4,
-                    leaf: compute_registration_leaf(&idc, RATE),
-                },
-            )]
+            vec![SyncMessage::new(config_actor(), &release(idc))]
+        );
+        assert_eq!(
+            events(&response),
+            vec![RlnEvent::Slashed(Slashed {
+                tree_id: TREE_ID,
+                id_commitment: idc,
+            })]
         );
         assert_unbounded(&response);
     }
@@ -1216,41 +1187,21 @@ mod tests {
     #[test]
     #[should_panic(expected = "id_commitment arg must match hash(identity_secret)")]
     fn slash_rejects_a_wrong_secret() {
-        let (msg, idc) = slash();
-        let Message::Slash {
-            tree_id,
-            id_commitment,
-            leaf_index,
-            ..
-        } = msg
-        else {
-            unreachable!()
-        };
+        let (_, idc) = slash();
         let mut wrong = secret();
         wrong[1] = 1;
         let _ = handle_message(
             &receive(membership_actor(&idc), None, &member_with(idc, 7)),
             Message::Slash {
-                tree_id,
-                id_commitment,
+                tree_id: TREE_ID,
+                id_commitment: idc,
                 identity_secret: wrong,
-                leaf_index,
             },
         );
     }
 
-    fn release(idc: [u8; 32]) -> Message {
-        Message::Release {
-            tree_id: TREE_ID,
-            id_commitment: idc,
-            rate_limit: RATE,
-            leaf_index: 4,
-            leaf: compute_registration_leaf(&idc, RATE),
-        }
-    }
-
     #[test]
-    fn release_uncounts_and_removes_the_leaf() {
+    fn release_uncounts_and_keeps_the_next_index() {
         let idc = commitment();
         let response = handle_message(
             &receive(
@@ -1264,13 +1215,8 @@ mod tests {
         expected.total_registrations -= 1;
         expected.current_total_rate_limit -= RATE;
         assert_eq!(post_state(&response), encode(&expected));
-        assert_eq!(
-            response.sync_messages,
-            vec![merkle_to_tree(&MerkleMessage::Remove {
-                index: 4,
-                leaf: compute_registration_leaf(&idc, RATE),
-            })]
-        );
+        assert!(response.sync_messages.is_empty());
+        assert!(response.events.is_empty());
     }
 
     #[test]
@@ -1307,7 +1253,7 @@ mod tests {
     }
 
     #[test]
-    fn extend_in_grace_renews_and_asks_the_config_to_charge() {
+    fn extend_in_grace_renews_asks_the_config_to_charge_and_emits() {
         let grace_start = NOW_MS - 10;
         let response = handle_message(
             &paying(receive(
@@ -1336,6 +1282,14 @@ mod tests {
                 )
                 .with_grants([payer_balance()])
             ]
+        );
+        assert_eq!(
+            events(&response),
+            vec![RlnEvent::Extended(Extended {
+                tree_id: TREE_ID,
+                id_commitment: commitment(),
+                expiry_timestamp_ms: expected.expiry_timestamp_ms(),
+            })]
         );
     }
 
@@ -1428,6 +1382,7 @@ mod tests {
             response.sync_messages[0].to.program_account_id,
             NATIVE_TOKEN_PROGRAM_ID
         );
+        assert!(response.events.is_empty());
     }
 
     #[test]
@@ -1445,13 +1400,12 @@ mod tests {
         Message::Erase {
             tree_id: TREE_ID,
             id_commitment: commitment(),
-            leaf_index: 4,
             now_ms,
         }
     }
 
     #[test]
-    fn erase_after_expiry_clears_and_releases() {
+    fn erase_after_expiry_clears_releases_and_emits() {
         let grace_start = NOW_MS - secs_to_millis(GRACE_SEC);
         let response = handle_message(
             &receive(
@@ -1466,6 +1420,13 @@ mod tests {
         assert_eq!(
             response.sync_messages,
             vec![SyncMessage::new(config_actor(), &release(commitment()))]
+        );
+        assert_eq!(
+            events(&response),
+            vec![RlnEvent::Erased(Erased {
+                tree_id: TREE_ID,
+                id_commitment: commitment(),
+            })]
         );
     }
 

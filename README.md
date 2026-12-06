@@ -67,10 +67,14 @@ bash ../tools/e2e-local.sh                                # lifecycle against a 
 
 `tools/e2e-local.sh` boots the pinned sequencer with `dev.sh`, funds a payer at
 genesis, and runs `lez-rln/tests/local_sequencer.rs`: deploy, init, three
-registrations, an RLN proof against the on-chain root, a refused duplicate,
-slash, extend and erase. It stamps memberships with second-long durations so
-the two time-gated steps clear within a minute of chain time; expect it to
-take a few minutes. On macOS the state tests need
+registrations, a refused duplicate, slash, extend and erase. After each step
+it rebuilds the tree from the program's events, checks its root, and verifies
+an RLN proof made from it. The events come from `LEZ_RLN_INDEXER_URL` when set,
+else from the sequencer's own blocks, so no indexer is needed. It stamps
+memberships with second-long durations so the two time-gated steps clear
+within a minute of chain time; expect it to take a few minutes. A guest built
+locally rather than in docker is named by `LEZ_RLN_GUEST_DIR` (its `release/`
+dir), which every tool reads `rln_registration.bin` from. On macOS the state tests need
 `DYLD_FRAMEWORK_PATH=/Library/Developer/CommandLineTools/Library/Frameworks`
 (see `lez-rln/CLAUDE.md`).
 
@@ -92,12 +96,24 @@ cargo run --bin register_member  # registers a single identity (--count N to bat
 cargo run --bin run_rln_proof    # generate + verify RLN proof against on-chain root
 ```
 
-`run_rln_proof` is the canonical end-to-end smoke test: it registers an identity, fetches the merkle proof from the chain, generates an RLN proof via zerokit, and verifies it. Pass = the on-chain Poseidon merkle root matches what zerokit computes.
+`run_rln_proof` registers an identity, rebuilds the membership tree from the
+program's events (it needs `LEZ_RLN_INDEXER_URL`), generates an RLN proof via
+zerokit against that tree's root, and verifies it.
 
 `run_setup` creates the registry its payer owns under `LEZ_RLN_TREE_LABEL`
 (unset: the empty label) and prints the tree id. The other tools name the
 tree either by that id (`LEZ_RLN_TREE_ID_HEX`) or by its owner and label
 (`LEZ_RLN_REGISTRY_OWNER=<account id>`, `LEZ_RLN_TREE_LABEL`).
+
+`extend_member --id-commitment <hex>`, `slash_member --id-commitment <hex>
+--identity-secret <hex>` and `erase_member --id-commitment <hex>` send one
+`Extend`, `Slash` or `Erase` for a membership of that tree, wait for its effect
+and print `KEY=value` lines; the flags take `register_member`'s `ID_COMMITMENT`
+and `IDENTITY_SECRET_HASH` (`--identity-secret -` reads it from stdin, off the
+process table). The program takes an Extend only inside the grace
+period and an Erase only once the membership has expired. Exit 1 when the
+membership is missing, or the transaction reverts (fee charged), does not land,
+or has another effect; 2 on bad input.
 
 ### Wallets
 
@@ -119,10 +135,11 @@ the **account id** (`LEZ_RLN_PAYER`).
 
 ## Structure
 
-- `rln-layouts/` - Shared zero-copy layouts, constants, and PDA seed construction (no_std, used by both host and guest)
-- `methods/guest/` - zkVM guest programs (rln_registration, incremental_merkle_tree)
-- `src/rln/` - RLN client library (PDA derivation)
-- `src/merkle_tree/` - Merkle tree client library
+- `rln-layouts/` - Shared layouts, events, constants, and PDA seed construction (no_std, used by both host and guest)
+- `methods/guest/` - the zkVM guest program (rln_registration)
+- `src/rln/` - RLN client library (PDA derivation, transactions)
+- `src/zone/` - the membership tree rebuilt from the program's events; the events from an indexer
+  or rebuilt from a sequencer's blocks; the RLN zone's JSON shapes `zone_stub` serves
 - `src/bin/` - CLI tools
 
 ## Execution model
@@ -135,16 +152,14 @@ the program will touch. Sync messages run in emission order, each to
 completion before the next; a panic anywhere fails the whole transaction.
 
 An actor reads what it owns and asks for the rest: the config knows its price,
-treasury, merkle program and rate bounds; a membership knows its rate limit
-and dates. Nothing is claimed. What one actor tells another is accepted only
+treasury, rate bounds and next leaf index; a membership knows its rate limit,
+dates and leaf. Nothing is claimed. What one actor tells another is accepted only
 from the actor it must come from — a `Release` from anyone but the member's
 own membership, or an `InitMembership` from anyone but the tree's config, is
 refused — because the protocol lets any transaction message any actor.
 
 Authorization is per account: a signer, or a PDA whose owning program sends
-to it with the PDA's seed. The merkle program writes the tree only when the
-registration program's config actor messages it with the `main` seed. An
-actor that does not exist yet (a new config or membership PDA) is admitted by
+to it with the PDA's seed. An actor that does not exist yet (a new config or membership PDA) is admitted by
 that seed as **evidence** in the transaction, or by the seed on the message
 that reaches it; a declared account that neither exists, signs, nor is
 seeded fails the transaction.
@@ -155,61 +170,111 @@ blocks whose timestamp lies in `[now_ms, now_ms + CLOCK_CLAIM_TOLERANCE_MS)`;
 a claim behind chain time only shortens the member's own window, and one
 ahead is never included.
 
-The leaf index is never sent for a registration. The merkle program assigns
-it on insert (its own `next_index`), so two registrations built from the same
-chain state both land, at consecutive indices. No account records it: clients
-find a member's leaf by scanning the tree for `hash(id_commitment, rate_limit)`
-(`merkle_tree::find_leaf_index`).
+The leaf index is never sent for a registration. The config assigns it from
+its own `next_index`, which only ever advances, and records it in the new
+membership; registrations against one config run one after another, so two
+built from the same chain state both land, at consecutive indices. Register
+refuses once `next_index` reaches `LEAF_CAPACITY` (2^20).
 
 Each account holds one state per program. Registration state lives in the
-registration program's state of its PDAs, the tree in the merkle program's
-state of `tree_main`, balances in the native program's. A program can write
-only its own states.
+registration program's state of its PDAs, balances in the native program's.
+A program can write only its own states.
 
-## Merkle Tree Program
+## Events and the off-chain tree
 
-The incremental Merkle tree (depth 9, 512 leaves) lives in one account. Depth is
-a cost decision, not a capacity one: an insert costs one Poseidon compression
-per level, and a register transaction's 10M-gas budget has room for nine.
+There is no Merkle tree on chain. Every successful action emits one
+`ProgramEvent` (`rln-layouts/src/events.rs`), and a reader — the RLN zone, or
+`src/zone` here — rebuilds the depth-20 membership tree from them. LEZ keeps
+the events of public execution only, attributes them to the program's
+account, returns them in depth-first order of the messages that emitted them,
+and drops them with a transaction that fails. The LEZ indexer serves them
+(`getEvents`, `subscribeToEvents`); the sequencer's RPC does not.
 
-### Storage Layout
+`selector` is the first 8 bytes of `sha256("rln_registration::<Event>")`;
+`data` is the borsh encoding of the struct: fixed-width little-endian fields
+in this order, no length prefixes, ids 32 bytes.
 
-The merkle program's state at the **main account** (seeds `["main", tree_id]`)
-holds tree metadata (depth, `next_index`, root, 4 previous roots, 10 cached
-default hashes) followed by every populated node of the tree in sparse format.
-A full tree is under 35 KB (asserted at build time via `TREE_SHARD_MAX_BYTES`);
-every merkle session reads and rewrites the whole state, which is what bounds
-its size now that the protocol no longer caps it.
+| Event | Selector | Emitted by | Fields | Size |
+|---|---|---|---|---|
+| `Registered` | `b7ab5ade1703cde8` | config, at Register | `tree_id`, `id_commitment`, `rate_limit` u64, `expiry_timestamp_ms` u64, `leaf_index` u64 | 88 B |
+| `Extended` | `631ffa56866231d2` | membership, at Extend | `tree_id`, `id_commitment`, `expiry_timestamp_ms` u64 | 72 B |
+| `Slashed` | `19e9a783dd521a1b` | membership, at Slash | `tree_id`, `id_commitment` | 64 B |
+| `Erased` | `88af4b20b9dcb6aa` | membership, at Erase | `tree_id`, `id_commitment` | 64 B |
 
-### Sparse Node Storage
+`expiry_timestamp_ms` is the end of the grace period
+(`MembershipState::expiry_timestamp_ms`). One program serves several
+registries, each named by `tree_id` first in every event; a reader keeps one
+tree per `tree_id` and applies its events in LEZ block order:
 
+- `Registered`: insert `poseidon(id_commitment, rate_limit)` at `leaf_index`. Per `tree_id` the
+  indices run 0, 1, 2… in the order the transactions ran, so a gap is a missed event.
+- `Slashed`: remove the leaf.
+- expiry: remove the leaf once the chain's time reaches `expiry_timestamp_ms`.
+- `Extended`: keep the new expiry; put the leaf back if expiry had already removed it.
+- `Erased`: no tree change (Erase is refused before expiry); a reader still holding the leaf
+  removes it.
+
+An index is never reused, so the tree is a function of the events alone.
+
+### Without an indexer: events from the sequencer's blocks, and `zone_stub`
+
+The LEZ v0.4.1 indexer reads its blocks from Bedrock, so a standalone `dev.sh`
+sequencer has none. `src/zone/sequencer.rs` rebuilds the events from the
+sequencer's own blocks instead (`getBlockRange`; each user transaction has a
+receipt saying whether it applied). For a successful transaction whose root
+message goes to the program: `Initialize` fixes a registry's durations,
+`Register` is `Registered` at the registry's count of earlier successful
+Registers (only a Register moves the config's `next_index`, by one) with
+expiry `now_ms + active + grace`, `Extend` is `Extended` one grace plus one
+active period later, `Slash` and `Erase` are `Slashed` and `Erased`. **It does
+not see the program called by another program, or from the public part of a
+privacy-preserving transaction**: those emit events only the indexer keeps.
+It is a stand-in for local chains, where every transaction against the
+program comes from this crate's tools.
+
+`zone_stub` (`src/bin/zone_stub.rs`) serves the RLN zone's HTTP API over those
+events, with the zone's JSON bodies (zone v3, `logos-rln-membership-zone`
+`2e77fb2`, at depth 20): `GET /roots/{window_size}`,
+`GET /merkle_proof/{leaf_index | id_commitment hex}` and `GET /health`, for the
+first registry given, and `/registry/{tree id | config account}/...` for each.
+Every LEZ block that changes a tree is one batch (`channel_status`); there is no
+Bedrock behind it. A batch is `finalized` at once, unless `--adopt-after-blocks n
+--finalize-after-blocks m` keep it `pending` for n more blocks and `adopted`
+until m. A membership is `in_tree` until slashed or erased (`ended`, `ended_at`)
+or expired (no `ended`); `status` follows the head's clock. The membership
+durations come from each registry's `Initialize` (the indexer source takes
+`--active-duration-sec` and `--grace-duration-sec`).
+
+```bash
+cargo run --bin zone_stub -- --port 3160 --sequencer-url http://127.0.0.1:3157/ \
+    --tree-id <64 hex> [--tree-id ...] [--program <id>]    # or --source indexer --indexer-url <url>
 ```
-[count: u16le] [offset: u16le, hash: 32 bytes] [offset: u16le, hash: 32 bytes] ...
-```
 
-Entries are sorted by BFS offset (`(2^level - 1) + index_within_level`) for
-binary search. Only modified nodes are stored; unmodified nodes use cached
-default hashes.
+The program defaults to `LEZ_RLN_REGISTRATION_PROGRAM_ID`, then the first
+tree's `~/.logos-lez-rln/programs_<tree>.json`. `src/zone/fixtures/` holds the
+zone's own bodies (from `rln_zone_query`), which the stub's tests compare
+shapes with.
 
-### Operations
+For tests, `--fault-control` adds `GET`/`POST /stub/faults`: the zone routes
+can answer 503 (`"answer": "error"`), hold every request (`"silent"`), or serve
+a proof path that does not hash to its root (`"proof": "bad_path"`). The state
+counts the requests served per route and outcome. The flags and the body are
+in `src/bin/zone_stub.rs`.
 
-`rln_layouts::MerkleMessage` (Borsh) is what the tree actor receives:
+`fold_root --now-ms <head block ms> [--json] [file]` folds a registry's root
+from its memberships' state fields alone (`src/fold.rs`: no events, no
+reader), with expiry applied at that time: an independent check of a reader's
+or a zone's root on a chain where every leaf is known.
 
-| Message    | Actor | Payload                        |
-|------------|-------|--------------------------------|
-| Initialize | main  |                                |
-| Insert     | main  | `leaf` (index = tree's `next_index`) |
-| Remove     | main  | `index: u64, leaf` (leaf at `index` must equal `leaf`) |
-
-The merkle tree program is never messaged directly by clients. The RLN
-registration program's config actor messages it carrying the `main` PDA seed,
-which is what authorizes the tree write.
+`path_root [file]` hashes a Merkle path (`rate_commitment`, `path_elements`,
+`identity_path_index` or `leaf_index`, as in the zone's `/merkle_proof` `proof`)
+to its root and prints it; exit 1 when the input's `root` differs, 2 on bad input
+or a `depth` other than 20 (`fold::path_root`).
 
 ## RLN Registration Program
 
-The registration program controls access to the merkle tree and manages
-membership. It is the only entity that can insert or remove leaves, enforced
-via PDA authorization on the tree account.
+The registration program manages membership: payment, the rate-limit pool,
+leaf indices and the events readers rebuild the tree from.
 
 ### Accounts
 
@@ -225,9 +290,8 @@ zero-padded to 32 bytes (string labels) or passed through (32-byte args).
 
 | Account          | Seeds                                       | Contents                                              |
 |------------------|---------------------------------------------|-------------------------------------------------------|
-| Config           | `["config", tree_id]`                       | Merkle program ID, tree ID, price, treasury, rate limit tracking, membership durations |
-| Tree main        | `["main", tree_id]`                         | The whole merkle tree (merkle program's state)        |
-| Membership       | `["membership", tree_id, id_commitment]`    | Per-identity (rate_limit, expiry timestamps) |
+| Config           | `["config", tree_id]`                       | Tree ID, price, treasury, rate limit tracking, membership durations, rate bounds, next leaf index (136 B) |
+| Membership       | `["membership", tree_id, id_commitment]`    | Per-identity rate limit, dates and leaf index (64 B) |
 
 The treasury is deliberately **not** a PDA. A PDA is spendable only by its
 owning program, and this program has no message that would spend it — so a
@@ -246,44 +310,41 @@ there says which actor each entry message is for and which messages are
 internal to the program's own actors.
 
 **Initialize** (to the owner's own account, which signs) — Writes the config
-PDA of the registry that account owns under the message's label: merkle
-program ID, tree ID, price, treasury, rate-limit cap and bounds, membership
-durations. A program is told who signed only for the account a message is
+PDA of the registry that account owns under the message's label: tree ID,
+price, treasury, rate-limit cap and bounds, membership durations, and
+`next_index` 0. A program is told who signed only for the account a message is
 delivered to, so the message enters at the owner's account, where the tree id
 is computed, and the program forwards it to that tree's config, which accepts
-it from nowhere else. One-shot: a non-empty state is refused. **InitializeMerkleTree** (to the
-config) — the config messages the merkle program it stores to initialize the
-tree, granting it the `main` PDA seed.
+it from nowhere else. One-shot: a non-empty state is refused.
 
 **Register** (to the config) — Atomic payment + registration, in one asset.
-The config checks the rate against its bounds and capacity, computes
-`leaf = hash(id_commitment, rate_limit)`, then sends in order: a native
-transfer of `rate_limit * price_per_unit` from the paying account to the
+The config checks the rate against its bounds and capacity and that a leaf
+index is left, takes `next_index` as the member's leaf, then sends in order: a
+native transfer of `rate_limit * price_per_unit` from the paying account to the
 treasury; `InitMembership` to the new membership PDA (refused on a non-empty
-state, which is what makes an `id_commitment` unique); `Insert` to the merkle
-program to append the leaf at the tree's `next_index` (the tree picks the
-index; the message names none). The payer signs the transaction and is also
-its fee payer, so one account and one balance cover the whole thing, and
-`now_ms` dates the membership and pins the validity window.
+state, which is what makes an `id_commitment` unique, and reverts the whole
+transaction, index and event included). It emits `Registered`. The payer
+signs the transaction and is also its fee payer, so one account and one
+balance cover the whole thing, and `now_ms` dates the membership and pins the
+validity window.
 
 **Slash** (to the membership) — Anyone can remove a spammer by providing their
 `identity_secret`. The membership verifies `id_commitment =
-hash(identity_secret)`, clears itself, and sends `Release` to the config,
-which uncounts the rate limit and has the merkle program remove the leaf at
-the caller's leaf-index hint — refused unless that leaf is
-`hash(id_commitment, rate_limit)` with the membership's own rate limit.
+hash(identity_secret)`, clears itself, emits `Slashed`, and sends `Release` to
+the config, which uncounts the rate limit.
 
 **Extend** (to the membership) — Renews an existing membership's active
 period (a membership in its grace period can be extended rather than
-re-registered), then sends `ChargeRenewal` to the config, which moves the
-registration price from the payer to the treasury. Anyone may call it,
-including on someone else's behalf, but it costs the same as registering that
-membership's rate limit — free renewal would let a third party pin an
-abandoned membership's share of the rate-limit budget indefinitely.
+re-registered), emits `Extended` with the new expiry, then sends
+`ChargeRenewal` to the config, which moves the registration price from the
+payer to the treasury. Anyone may call it, including on someone else's
+behalf, but it costs the same as registering that membership's rate limit —
+free renewal would let a third party pin an abandoned membership's share of
+the rate-limit budget indefinitely.
 
-**Erase** (to the membership) — Removes an expired membership and, through
-`Release`, has the merkle program remove its leaf (index checked by content,
-as for Slash), returning the member's rate limit to the pool.
+**Erase** (to the membership) — Removes an expired membership, emits `Erased`,
+and through `Release` returns the member's rate limit to the pool. Its leaf
+index stays used.
 
 There is no faucet and no free-registration path. A faucet is not expressible
 for the native asset — no program can mint it — so balance arrives only at

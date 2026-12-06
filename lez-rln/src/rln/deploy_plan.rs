@@ -27,7 +27,7 @@ use super::{
     ProgramIds,
     client::{RegistryParams, tree_label},
     deploy_keys::{DeployKeys, ProgramRole, account_of},
-    derive_config_account, derive_tree_main_account,
+    derive_config_account,
     program_ids::hex_id,
 };
 
@@ -100,7 +100,6 @@ pub struct PlannedRegistry {
     pub tree_label: [u8; 32],
     pub tree_id: [u8; 32],
     pub config_account: AccountId,
-    pub tree_main_account: AccountId,
     pub treasury_account: AccountId,
     pub treasury_public_key: SigningKeyState,
     pub params: RegistryParams,
@@ -127,7 +126,6 @@ impl DeploymentPlan {
         }
         let programs = ProgramIds {
             registration: account_of(&keys.program_header(ProgramRole::Registration)),
-            merkle: account_of(&keys.program_header(ProgramRole::Merkle)),
         };
         let owner_key = keys.registry_owner();
         let owner = account_of(&owner_key);
@@ -145,7 +143,6 @@ impl DeploymentPlan {
                 tree_label,
                 tree_id,
                 config_account: derive_config_account(&programs.registration, &tree_id),
-                tree_main_account: derive_tree_main_account(&programs.registration, &tree_id),
                 treasury_account: account_of(&treasury_key),
                 treasury_public_key: initial_key(&treasury_key),
                 params: spec.params,
@@ -171,21 +168,17 @@ impl DeploymentPlan {
         self
     }
 
-    /// The plan as JSON. `images` are the image ids of the registration and
-    /// the merkle binary, when the binaries are at hand.
-    pub fn to_json(&self, images: Option<(&ProgramId, &ProgramId)>) -> Value {
-        let image = |id: Option<&ProgramId>| id.map_or(Value::Null, |id| json!(hex_image_id(id)));
+    /// The plan as JSON. `image` is the image id of the registration binary,
+    /// when the binary is at hand.
+    pub fn to_json(&self, image: Option<&ProgramId>) -> Value {
         json!({
             "format": PLAN_FORMAT,
             "version": PLAN_VERSION,
             "name": self.name,
             "lez": LEZ_TAG,
             "registration_program_id": hex_id(&self.programs.registration),
-            "merkle_program_id": hex_id(&self.programs.merkle),
             "registration_program_account": self.programs.registration.to_string(),
-            "merkle_program_account": self.programs.merkle.to_string(),
-            "registration_image_id": image(images.map(|(registration, _)| registration)),
-            "merkle_image_id": image(images.map(|(_, merkle)| merkle)),
+            "registration_image_id": image.map_or(Value::Null, |id| json!(hex_image_id(id))),
             "owner_account": self.owner.to_string(),
             "owner_public_key": self.owner_public_key.to_string(),
             "payer_account": self.payer.to_string(),
@@ -195,7 +188,6 @@ impl DeploymentPlan {
                 "tree_id": hex::encode(registry.tree_id),
                 "config_account": registry.config_account.to_string(),
                 "config_account_hex": hex_id(&registry.config_account),
-                "tree_main_account": registry.tree_main_account.to_string(),
                 "treasury_account": registry.treasury_account.to_string(),
                 "treasury_public_key": registry.treasury_public_key.to_string(),
                 "price_per_unit": registry.params.price_per_unit.to_string(),
@@ -306,11 +298,7 @@ pub fn differences(derived: &Value, file: &Value) -> Vec<String> {
 /// Where a registry's config on chain is not what the plan initializes it
 /// with, one line per field: empty when it is. `Initialize` is one-shot, so
 /// a difference here is for the registry's life.
-pub fn config_differences(
-    registry: &PlannedRegistry,
-    merkle: &AccountId,
-    config: &ConfigState,
-) -> Vec<String> {
+pub fn config_differences(registry: &PlannedRegistry, config: &ConfigState) -> Vec<String> {
     let mut out = Vec::new();
     let mut check = |field: &str, planned: String, on_chain: String| {
         if planned != on_chain {
@@ -324,11 +312,6 @@ pub fn config_differences(
         "tree_id",
         hex::encode(registry.tree_id),
         hex::encode(config.tree_id),
-    );
-    check(
-        "merkle_program_id",
-        hex_id(merkle),
-        hex::encode(config.merkle_program_id),
     );
     check(
         "treasury_account",
@@ -432,7 +415,6 @@ mod tests {
             (mix.params.min_rate_limit, mix.params.max_rate_limit),
             (20, 100)
         );
-        assert_ne!(plan.programs.registration, plan.programs.merkle);
     }
 
     #[test]
@@ -442,7 +424,6 @@ mod tests {
             DeploymentPlan::derive(&DeployKeys::new([7u8; 32], "rehearsal").unwrap(), &specs())
                 .unwrap();
         assert_ne!(plan.programs.registration, other.programs.registration);
-        assert_ne!(plan.programs.merkle, other.programs.merkle);
         assert_ne!(plan.owner, other.owner);
         assert_ne!(
             plan.registries[0].config_account,
@@ -453,7 +434,7 @@ mod tests {
     #[test]
     fn a_plan_file_derives_the_plan_it_holds() {
         let plan = DeploymentPlan::derive(&keys(), &specs()).unwrap();
-        let mut file = plan.to_json(Some((&[1u32; 8], &[2u32; 8])));
+        let mut file = plan.to_json(Some(&[1u32; 8]));
         file["sequencer"] = json!("http://127.0.0.1:1/");
 
         let (name, from_file) = specs_of(&file).unwrap();
@@ -463,12 +444,41 @@ mod tests {
             .unwrap()
             .to_json(None);
         assert_eq!(differences(&derived, &file), Vec::<String>::new());
-        assert_eq!(image_mismatch(&file, "merkle_image_id", &[2u32; 8]), None);
-        assert!(image_mismatch(&file, "merkle_image_id", &[3u32; 8]).is_some());
         assert_eq!(
-            image_mismatch(&derived, "merkle_image_id", &[3u32; 8]),
+            image_mismatch(&file, "registration_image_id", &[1u32; 8]),
             None
         );
+        assert!(image_mismatch(&file, "registration_image_id", &[3u32; 8]).is_some());
+        assert_eq!(
+            image_mismatch(&derived, "registration_image_id", &[3u32; 8]),
+            None
+        );
+    }
+
+    /// The plan names one program and no tree account: the registry keeps no
+    /// tree on chain.
+    #[test]
+    fn a_plan_names_no_merkle_program_and_no_tree_account() {
+        let file = DeploymentPlan::derive(&keys(), &specs())
+            .unwrap()
+            .to_json(None);
+        let keys_of = |value: &Value| -> Vec<String> {
+            value
+                .as_object()
+                .expect("an object")
+                .keys()
+                .cloned()
+                .collect()
+        };
+        for key in keys_of(&file)
+            .iter()
+            .chain(&keys_of(&file["registries"][0]))
+        {
+            assert!(
+                !key.contains("merkle") && !key.contains("tree_main"),
+                "{key}"
+            );
+        }
     }
 
     /// A payer of its own moves the payer and nothing else, and the file
@@ -520,7 +530,6 @@ mod tests {
         let plan = DeploymentPlan::derive(&keys(), &specs()).unwrap();
         let relay = &plan.registries[0];
         let config = ConfigState {
-            merkle_program_id: *plan.programs.merkle.value(),
             tree_id: relay.tree_id,
             price_per_unit: relay.params.price_per_unit,
             treasury_account_id: *relay.treasury_account.value(),
@@ -531,19 +540,17 @@ mod tests {
             grace_period_duration_for_new_memberships_sec: relay.params.grace_period_duration_sec,
             min_rate_limit: relay.params.min_rate_limit,
             max_rate_limit: relay.params.max_rate_limit,
+            next_index: 3,
         };
-        assert_eq!(
-            config_differences(relay, &plan.programs.merkle, &config),
-            Vec::<String>::new()
-        );
+        assert_eq!(config_differences(relay, &config), Vec::<String>::new());
 
         let squatted = ConfigState {
             treasury_account_id: [9u8; 32],
             max_rate_limit: relay.params.max_rate_limit + 1,
             ..config
         };
-        let found = config_differences(relay, &plan.programs.registration, &squatted);
-        for field in ["merkle_program_id", "treasury_account", "parameters"] {
+        let found = config_differences(relay, &squatted);
+        for field in ["treasury_account", "parameters"] {
             assert!(
                 found
                     .iter()

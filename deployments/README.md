@@ -24,7 +24,7 @@ A descriptor is:
 ```json
 {
   "name": "<name>", "tree_id": "<64 hex>", "sequencer": "<url>",
-  "registration_program_id": "<64 hex>", "merkle_program_id": "<64 hex>",
+  "registration_program_id": "<64 hex>",
   "config_account": "<base58>", "payer_account": "<base58>", "treasury_account": "<base58>"
 }
 ```

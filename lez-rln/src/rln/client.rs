@@ -2,12 +2,15 @@
 //! `register_member`, `run_rln_proof` and `register_commitments`).
 //!
 //! Every read and every transaction names ACTORS: the registration program
-//! at `config` and `membership`, the merkle program at `tree_main`, and the
-//! native program at `payer` and `treasury`. A transaction sends one root
-//! message to one actor and declares every actor the program will touch;
-//! an actor that does not exist on chain yet is admitted by evidence (the
-//! PDA seed it will be derived from). Which actor a message is for is the
-//! guest's contract (`methods/guest/src/program.rs`).
+//! at `config` and `membership`, and the native program at `payer` and
+//! `treasury`. A transaction sends one root message to one actor and declares
+//! every actor the program will touch; an actor that does not exist on chain
+//! yet is admitted by evidence (the PDA seed it will be derived from). Which
+//! actor a message is for is the guest's contract
+//! (`methods/guest/src/program.rs`).
+//!
+//! There is no tree on chain: a membership records its own leaf index, and
+//! the tree is rebuilt from the program's events (`crate::zone`).
 
 use std::{path::PathBuf, time::Duration};
 
@@ -32,7 +35,6 @@ use wallet::{
 
 use crate::{
     fr_bytes::{bytes_le_to_fr, fr_to_bytes_le},
-    merkle_tree::{fetch_tree_state, find_leaf_index, main_seed, tree_actor},
     rln::{
         CONFIG_SIZE, MEMBERSHIP_SIZE, Message, ProgramIds, config_seed,
         deploy_keys::{DeployKeys, ProgramRole, account_of},
@@ -146,9 +148,31 @@ impl RegistryParams {
 
 pub const REGISTRATION_BINARY: &str =
     "methods/guest/target/riscv32im-risc0-zkvm-elf/docker/rln_registration.bin";
-pub const MERKLE_TREE_BINARY: &str =
-    "methods/guest/target/riscv32im-risc0-zkvm-elf/docker/incremental_merkle_tree.bin";
+/// A directory whose `rln_registration.bin` the tools read instead of
+/// [`REGISTRATION_BINARY`] (a local build's `release/` dir), as the state
+/// tests do.
+pub const GUEST_DIR_ENV: &str = "LEZ_RLN_GUEST_DIR";
 pub const DATA_DIR: &str = ".logos-lez-rln";
+
+/// The registration guest binary the tools load and deploy:
+/// `$LEZ_RLN_GUEST_DIR/rln_registration.bin` when that is set, else
+/// [`REGISTRATION_BINARY`], relative to `lez-rln/`.
+///
+/// Only the docker build reproduces the deployed image id, so a set
+/// `LEZ_RLN_GUEST_DIR` is announced on stderr: a value left in a shell would
+/// otherwise plan or deploy a local build without a word.
+pub fn registration_binary() -> String {
+    match std::env::var(GUEST_DIR_ENV) {
+        Ok(dir) if !dir.is_empty() => {
+            let path = format!("{}/rln_registration.bin", dir.trim_end_matches('/'));
+            eprintln!(
+                "{GUEST_DIR_ENV} is set: using {path}, not the docker build {REGISTRATION_BINARY}"
+            );
+            path
+        }
+        _ => REGISTRATION_BINARY.to_string(),
+    }
+}
 
 /// The password a wallet storage is sealed with: `LEE_WALLET_PASSWORD`, or
 /// empty for an unencrypted file. Tooling runs headless, so a storage that
@@ -188,21 +212,14 @@ pub async fn init_wallet() -> Wallet {
     }
 }
 
-/// Load the registration and merkle guest binaries from their default paths.
-/// Their image ids are what a deployed header must carry; their account ids
-/// are deployment state (`program_ids`).
-pub fn load_programs() -> (Program, Program) {
-    let registration_bytecode =
-        std::fs::read(REGISTRATION_BINARY).expect("Failed to read registration program binary");
-    let registration_program =
-        Program::new(registration_bytecode.into()).expect("Failed to parse registration program");
-
-    let merkle_bytecode =
-        std::fs::read(MERKLE_TREE_BINARY).expect("Failed to read merkle tree program binary");
-    let merkle_program =
-        Program::new(merkle_bytecode.into()).expect("Failed to parse merkle tree program");
-
-    (registration_program, merkle_program)
+/// Load the registration guest binary ([`registration_binary`]). Its image id
+/// is what a deployed header must carry; its account id is deployment state
+/// (`program_ids`).
+pub fn load_program() -> Program {
+    let path = registration_binary();
+    let registration_bytecode = std::fs::read(&path)
+        .unwrap_or_else(|e| panic!("Failed to read registration program binary {path}: {e}"));
+    Program::new(registration_bytecode.into()).expect("Failed to parse registration program")
 }
 
 /// Read one actor's state, panicking with `label` on a transport error. An
@@ -457,24 +474,7 @@ pub fn registration_leaf(id_commitment: &[u8; 32], rate_limit: u64) -> [u8; 32] 
     rate_commitment_from_fr(&id_commitment_fr, rate_limit)
 }
 
-/// The index of the membership's leaf, found by scanning the tree: no account
-/// records it. Slash and erase send it as a hint the merkle program checks by
-/// content.
-async fn locate_membership_leaf(
-    wallet_core: &Wallet,
-    programs: &ProgramIds,
-    tree_id: &[u8; 32],
-    membership: &MembershipState,
-) -> u64 {
-    let leaf = registration_leaf(&membership.id_commitment, membership.rate_limit);
-    find_leaf_index(
-        &fetch_tree_state(wallet_core, programs, tree_id).await,
-        &leaf,
-    )
-    .expect("the membership exists but no leaf in the tree holds it")
-}
-
-/// Outputs of `create_identity`: the RLN identity plus the on-chain leaf (rate commitment).
+/// Outputs of `create_identity`: the RLN identity plus its leaf (rate commitment).
 pub struct RlnIdentity {
     pub identity_secret: SecretFr,
     pub id_commitment_fr: Fr,
@@ -644,17 +644,6 @@ pub fn import_key(wallet_core: &mut Wallet, key: PublicAccountSecret) -> Account
         .key_chain_mut()
         .add_imported_public_account(key);
     account
-}
-
-/// Whether the tree of `tree_id` has been initialized.
-pub async fn is_tree_initialized(
-    wallet_core: &Wallet,
-    programs: &ProgramIds,
-    tree_id: &[u8; 32],
-) -> bool {
-    !read_actor_state(wallet_core, tree_actor(programs, tree_id), "tree")
-        .await
-        .is_empty()
 }
 
 /// An upper estimate of what deploying `segments` loader segments and
@@ -1051,41 +1040,28 @@ async fn seed_treasury(wallet_core: &Wallet, payer: AccountId, treasury: Account
     }
 }
 
-/// Reuse each program `known` names when its header carries the local
-/// binary's image id, and deploy whichever is not named. Merkle first, then
-/// registration. Initializes nothing and records nothing.
+/// Reuse the program `known` names when its header carries the local
+/// binary's image id, else deploy it. Initializes nothing and records
+/// nothing.
 ///
-/// With `keys`, each program lives at the account the deployment's key
-/// signs for (`ensure_program`).
+/// With `keys`, the program lives at the account the deployment's key signs
+/// for (`ensure_program`).
 pub async fn ensure_programs(
     wallet_core: &mut Wallet,
     registration_program: &Program,
-    merkle_program: &Program,
     known: KnownProgramIds,
     keys: Option<&DeployKeys>,
 ) -> ProgramIds {
-    let merkle = ensure_program(
-        wallet_core,
-        known.merkle,
-        merkle_program,
-        MERKLE_TREE_BINARY,
-        "Merkle tree program",
-        keys.map(|keys| (keys, ProgramRole::Merkle)),
-    )
-    .await;
     let registration = ensure_program(
         wallet_core,
         known.registration,
         registration_program,
-        REGISTRATION_BINARY,
+        &registration_binary(),
         "Registration program",
         keys.map(|keys| (keys, ProgramRole::Registration)),
     )
     .await;
-    ProgramIds {
-        registration,
-        merkle,
-    }
+    ProgramIds { registration }
 }
 
 /// The account that owns the registries this wallet sets up: the
@@ -1125,13 +1101,13 @@ pub struct Registry {
     pub tree_id: [u8; 32],
 }
 
-/// Initialize the registry `owner` owns under `tree_label` on `programs`,
-/// and its tree. Returns the tree id.
+/// Initialize the registry `owner` owns under `tree_label` on `programs`.
+/// Returns the tree id.
 ///
-/// Each step is skipped when its effect is already on chain, so a run that
-/// was interrupted is finished by running again. The parameters apply only
-/// to a config this call writes: an existing one keeps what it was
-/// initialized with.
+/// Skipped when the config is already on chain, so a run that was
+/// interrupted is finished by running again. The parameters apply only to a
+/// config this call writes: an existing one keeps what it was initialized
+/// with.
 ///
 /// The treasury is the account of `treasury_key` when given, else the next
 /// account of the wallet's key chain.
@@ -1147,14 +1123,6 @@ pub async fn initialize_registry(
     println!("  Registry owner: {owner}");
     println!("  Tree id: {}", hex::encode(tree_id));
     let config = config_actor(programs, &tree_id);
-    let tree_main = tree_actor(programs, &tree_id);
-    let config_mention = || {
-        pda_mention(
-            programs.registration,
-            config_seed(&tree_id),
-            programs.registration,
-        )
-    };
 
     if is_initialized(wallet_core, programs, &tree_id).await {
         println!("Registry already initialized for this tree");
@@ -1189,10 +1157,9 @@ pub async fn initialize_registry(
             wallet_core,
             vec![
                 AccountIdentity::Public(owner).select_program_actor_state(programs.registration),
-                config_mention(),
+                config_mention(programs, &tree_id),
             ],
             Message::Initialize {
-                merkle_program_id: *programs.merkle.value(),
                 tree_label: *tree_label,
                 price_per_unit: params.price_per_unit,
                 treasury_account_id: *treasury_id.value(),
@@ -1206,42 +1173,25 @@ pub async fn initialize_registry(
             config,
         )
         .await;
-    }
-
-    // Two transactions rather than one: a fused Initialize+merkle exceeds the
-    // gas the wallet declares once the tree's default hashes run inline.
-    if !is_tree_initialized(wallet_core, programs, &tree_id).await {
-        send_init_tx(
-            wallet_core,
-            vec![
-                config_mention(),
-                pda_mention(programs.registration, main_seed(&tree_id), programs.merkle),
-            ],
-            Message::InitializeMerkleTree { tree_id },
-            "InitializeMerkleTree",
-            tree_main,
-        )
-        .await;
         println!("  Registration initialized");
     }
     tree_id
 }
 
-/// Deploy (or reuse) both programs, record their ids, create the treasury, and
+/// Deploy (or reuse) the program, record its id, create the treasury, and
 /// initialize the registry the owner holds under `tree_label`.
 ///
 /// The owner is `registry_owner`, and the tree id follows from it and the
 /// label: it is this call's result, not its input.
 ///
-/// Programs are reused from `LEZ_RLN_{REGISTRATION,MERKLE}_PROGRAM_ID` or the
-/// tree's record when their headers carry the local binaries' image ids;
-/// whatever is missing is deployed. The record is written as soon as both ids
-/// are known, before initialization. With `keys`, the programs, the owner and
-/// the treasury are the deployment's own accounts.
+/// The program is reused from `LEZ_RLN_REGISTRATION_PROGRAM_ID` or the tree's
+/// record when its header carries the local binary's image id, else
+/// deployed. The record is written as soon as the id is known, before
+/// initialization. With `keys`, the program, the owner and the treasury are
+/// the deployment's own accounts.
 pub async fn run_setup(
     wallet_core: &mut Wallet,
     registration_program: &Program,
-    merkle_program: &Program,
     tree_label: &[u8; 32],
     params: &RegistryParams,
     keys: Option<&DeployKeys>,
@@ -1250,15 +1200,8 @@ pub async fn run_setup(
     let tree_id = owner_tree_id(owner.value(), tree_label);
     let known = known_program_ids(&tree_id).unwrap_or_else(|e| panic!("{e}"));
 
-    println!("Setup Step 1: Checking/deploying programs...");
-    let programs = ensure_programs(
-        wallet_core,
-        registration_program,
-        merkle_program,
-        known,
-        keys,
-    )
-    .await;
+    println!("Setup Step 1: Checking/deploying the program...");
+    let programs = ensure_programs(wallet_core, registration_program, known, keys).await;
     save_program_ids(&tree_id, &programs);
     println!(
         "  Program ids recorded in {}",
@@ -1318,11 +1261,10 @@ pub fn resolve_payer() -> AccountId {
 /// The execution gas a transaction declares.
 ///
 /// Left to itself the wallet declares what a simulation measures, capped at
-/// its configured `gas_limit` (2,000,000 by default), under half what a
-/// registration costs: a merkle insert is one Poseidon compression — about
-/// 902,000 cycles — per level of tree depth, and gas is cycles, summed over
-/// every delivery's session. So a metered transaction sets the limit for
-/// itself (`FeeParams::gas_limit`), which the wallet declares as given.
+/// its configured `gas_limit`. A metered transaction instead sets the limit
+/// for itself (`FeeParams::gas_limit`), which the wallet declares as given
+/// and does not simulate; gas is cycles, summed over every delivery's
+/// session.
 ///
 /// Defaults to the protocol's ceiling. The sequencer refuses a transaction
 /// declaring more than `MAX_GAS_EXEC`, so this is a ceiling rather than a
@@ -1369,10 +1311,6 @@ fn membership_mention(
         membership_seed(tree_id, id_commitment),
         programs.registration,
     )
-}
-
-fn tree_mention(programs: &ProgramIds, tree_id: &[u8; 32]) -> AccountMention {
-    pda_mention(programs.registration, main_seed(tree_id), programs.merkle)
 }
 
 /// The account `LEZ_RLN_PAYER` names, which pays a registration's fee.
@@ -1520,30 +1458,17 @@ async fn assert_can_afford(
     reserve
 }
 
-/// The config's `merkle_program_id` is the program the tree runs under; a
-/// record naming another merkle program would declare an actor the tree does
-/// not live at.
-fn check_merkle_program(config: &ConfigState, programs: &ProgramIds) {
-    assert_eq!(
-        config.merkle_program_id,
-        *programs.merkle.value(),
-        "the config's merkle program {} is not the recorded one {}",
-        hex::encode(config.merkle_program_id),
-        hex_id(&programs.merkle)
-    );
-}
-
 /// Register `id_commitment` at `rate_limit`, paid by `payer_id`, wait for the
-/// transaction's fate, and return the index the tree gave the leaf — `None`
-/// when the transaction was included without inserting it (a refused
-/// duplicate, a stale claim) or has not landed after `wait_account_attempts()`
-/// polls (it was sent and may still land: check the chain before
-/// re-registering).
+/// transaction's fate, and return the leaf index the config gave the
+/// membership, as the membership records it — `None` when the transaction
+/// was included without registering (a refused duplicate, a stale claim) or
+/// has not landed after `wait_account_attempts()` polls (it was sent and may
+/// still land: check the chain before re-registering).
 ///
-/// The config is read just before sending, for the price and the merkle
-/// program; chain time for `now_ms`, which the message pins its validity
-/// window to. The index is not sent: the tree assigns it, so concurrent
-/// registrations do not contend for one.
+/// The config is read just before sending, for the price, the treasury and
+/// whether a leaf index is left; chain time for `now_ms`, which the message
+/// pins its validity window to. The index is not sent: the config assigns
+/// it, so concurrent registrations do not contend for one.
 pub async fn register_identity(
     wallet_core: &mut Wallet,
     programs: &ProgramIds,
@@ -1552,17 +1477,20 @@ pub async fn register_identity(
     payer_id: &AccountId,
     rate_limit: u64,
 ) -> Option<u64> {
-    let leaf = registration_leaf(id_commitment, rate_limit);
+    bytes_le_to_fr(id_commitment).expect("id_commitment is not a valid BN254 field element");
 
     // Pre-flight reads side by side; chain time last, since the validity
     // window starts there.
-    let (config, tree) = tokio::join!(
+    let (config, before) = tokio::join!(
         read_config(wallet_core, programs, tree_id),
-        fetch_tree_state(wallet_core, programs, tree_id),
+        read_membership(wallet_core, programs, tree_id, id_commitment),
     );
-    check_merkle_program(&config, programs);
+    assert!(
+        config.has_leaf_left(),
+        "register: the registry has assigned all {} leaf indices",
+        crate::rln::LEAF_CAPACITY
+    );
     let treasury = AccountId::new(config.treasury_account_id);
-    let already_at = find_leaf_index(&tree, &leaf);
     let ((), max_fee) = tokio::join!(
         require_treasury(wallet_core, treasury, "register"),
         assert_can_afford(
@@ -1586,7 +1514,6 @@ pub async fn register_identity(
             config_mention(programs, tree_id),
             // Written for the first time here.
             membership_mention(programs, tree_id, id_commitment),
-            tree_mention(programs, tree_id),
             AccountIdentity::Public(*payer_id).balance(),
             AccountIdentity::PublicNoSign(treasury).balance(),
         ],
@@ -1602,13 +1529,14 @@ pub async fn register_identity(
 
     // A failed registration is still included (a charged revert with no
     // effect), so the block is the signal: once the transaction is in one,
-    // the leaf is either there or never will be.
+    // the membership is either there or never will be. Leaf indices are never
+    // reused, so a membership at the index it held before the send is not
+    // this transaction's.
     let outcome = await_outcome(wallet_core, hash, async || {
-        find_leaf_index(
-            &fetch_tree_state(wallet_core, programs, tree_id).await,
-            &leaf,
-        )
-        .filter(|&index| already_at.is_none_or(|old| index > old))
+        read_membership(wallet_core, programs, tree_id, id_commitment)
+            .await
+            .map(|membership| membership.leaf_index)
+            .filter(|&index| before.as_ref().is_none_or(|old| index != old.leaf_index))
     })
     .await;
     match outcome {
@@ -1680,8 +1608,9 @@ pub async fn extend_membership(
     .await
 }
 
-/// Erase an expired membership, zeroing its leaf. Any funded account can call
-/// this; a membership not yet expired is refused by the guest.
+/// Erase an expired membership, returning its rate limit to the pool. Any
+/// funded account can call this; a membership not yet expired is refused by
+/// the guest. Readers that expire leaves have already removed its leaf.
 pub async fn erase_membership(
     wallet_core: &mut Wallet,
     programs: &ProgramIds,
@@ -1689,15 +1618,11 @@ pub async fn erase_membership(
     id_commitment: &[u8; 32],
     fee_payer_id: &AccountId,
 ) -> common::HashType {
-    crate::fr_bytes::bytes_le_to_fr(id_commitment)
-        .expect("id_commitment is not a valid BN254 field element");
+    bytes_le_to_fr(id_commitment).expect("id_commitment is not a valid BN254 field element");
 
-    let config = read_config(wallet_core, programs, tree_id).await;
-    check_merkle_program(&config, programs);
-    let membership = read_membership(wallet_core, programs, tree_id, id_commitment)
+    read_membership(wallet_core, programs, tree_id, id_commitment)
         .await
         .expect("erase: no membership for this id_commitment");
-    let leaf_index = locate_membership_leaf(wallet_core, programs, tree_id, &membership).await;
 
     // Erase pays no price, only the fee.
     let (max_fee, _) = quoted_fee_reserve(wallet_core, "erase").await;
@@ -1706,13 +1631,11 @@ pub async fn erase_membership(
         message: Message::Erase {
             tree_id: *tree_id,
             id_commitment: *id_commitment,
-            leaf_index,
             now_ms,
         },
         accounts: vec![
             membership_mention(programs, tree_id, id_commitment),
             config_mention(programs, tree_id),
-            tree_mention(programs, tree_id),
         ],
     };
     send_metered_tx(
@@ -1725,9 +1648,10 @@ pub async fn erase_membership(
     .await
 }
 
-/// Slash a member by revealing their `identity_secret`, zeroing the leaf and
-/// returning the rate limit to the pool. Any funded account can call this;
-/// the guest checks `id_commitment == Poseidon(identity_secret)`.
+/// Slash a member by revealing their `identity_secret`, returning the rate
+/// limit to the pool; readers remove the leaf on the `Slashed` event. Any
+/// funded account can call this; the guest checks
+/// `id_commitment == Poseidon(identity_secret)`.
 pub async fn slash_membership(
     wallet_core: &mut Wallet,
     programs: &ProgramIds,
@@ -1736,15 +1660,11 @@ pub async fn slash_membership(
     id_commitment: &[u8; 32],
     fee_payer_id: &AccountId,
 ) -> common::HashType {
-    crate::fr_bytes::bytes_le_to_fr(identity_secret)
-        .expect("identity_secret is not a valid BN254 field element");
+    bytes_le_to_fr(identity_secret).expect("identity_secret is not a valid BN254 field element");
 
-    let config = read_config(wallet_core, programs, tree_id).await;
-    check_merkle_program(&config, programs);
-    let membership = read_membership(wallet_core, programs, tree_id, id_commitment)
+    read_membership(wallet_core, programs, tree_id, id_commitment)
         .await
         .expect("slash: no membership for this id_commitment");
-    let leaf_index = locate_membership_leaf(wallet_core, programs, tree_id, &membership).await;
 
     let (max_fee, _) = quoted_fee_reserve(wallet_core, "slash").await;
     let plan = TxPlan {
@@ -1752,12 +1672,10 @@ pub async fn slash_membership(
             tree_id: *tree_id,
             id_commitment: *id_commitment,
             identity_secret: *identity_secret,
-            leaf_index,
         },
         accounts: vec![
             membership_mention(programs, tree_id, id_commitment),
             config_mention(programs, tree_id),
-            tree_mention(programs, tree_id),
         ],
     };
     send_metered_tx(

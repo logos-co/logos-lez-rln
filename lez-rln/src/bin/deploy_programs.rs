@@ -1,14 +1,14 @@
-//! Deploy (or reuse) the registration and merkle programs, and print their
-//! ids. Initializes no tree and writes no `programs_<tree>.json` record.
+//! Deploy (or reuse) the registration program, and print its id. Initializes
+//! no registry and writes no `programs_<tree>.json` record.
 //!
-//! Programs named by `LEZ_RLN_REGISTRATION_PROGRAM_ID` /
-//! `LEZ_RLN_MERKLE_PROGRAM_ID` (64 hex each) are reused when their headers
-//! carry the local binaries' image ids; the rest are deployed, paid by
-//! `LEZ_RLN_PAYER`. A named id whose header is empty or carries another image
-//! fails. `run_setup` then takes the printed ids through the same variables.
+//! A program named by `LEZ_RLN_REGISTRATION_PROGRAM_ID` (64 hex) is reused
+//! when its header carries the local binary's image id; otherwise it is
+//! deployed, paid by `LEZ_RLN_PAYER`. A named id whose header is empty or
+//! carries another image fails. `run_setup` then takes the printed id through
+//! the same variable.
 //!
-//! With `LEZ_RLN_DEPLOY_SECRET_FILE` and `LEZ_RLN_DEPLOY_NAME` each program
-//! is deployed at the account that deployment's key signs for
+//! With `LEZ_RLN_DEPLOY_SECRET_FILE` and `LEZ_RLN_DEPLOY_NAME` the program is
+//! deployed at the account that deployment's key signs for
 //! (`rln::deploy_keys`), so its id is known beforehand.
 //!
 //! The last lines on stdout, one `key=value` each (the wallet prints its own
@@ -16,9 +16,7 @@
 //!
 //! ```text
 //! registration_program_id=<64 hex>
-//! merkle_program_id=<64 hex>
 //! registration_program_account=<base58>
-//! merkle_program_account=<base58>
 //! ```
 //!
 //! ```bash
@@ -26,7 +24,7 @@
 //! ```
 
 use logos_lez_rln::rln::{
-    client::{ensure_programs, init_wallet, load_programs},
+    client::{ensure_programs, init_wallet, load_program},
     deploy_keys::DeployKeys,
     program_ids::{env_program_ids, hex_id},
 };
@@ -42,20 +40,17 @@ async fn main() {
         std::process::exit(2);
     });
     let mut wallet_core = init_wallet().await;
-    let (registration_program, merkle_program) = load_programs();
+    let registration_program = load_program();
 
     println!("=== RLN program deploy ===\n");
     let programs = ensure_programs(
         &mut wallet_core,
         &registration_program,
-        &merkle_program,
         known,
         keys.as_ref(),
     )
     .await;
 
     println!("registration_program_id={}", hex_id(&programs.registration));
-    println!("merkle_program_id={}", hex_id(&programs.merkle));
     println!("registration_program_account={}", programs.registration);
-    println!("merkle_program_account={}", programs.merkle);
 }

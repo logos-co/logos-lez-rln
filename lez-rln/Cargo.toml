@@ -26,14 +26,24 @@ wallet = { git = "https://github.com/logos-blockchain/logos-execution-zone.git",
 common = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1" }
 sequencer_service_rpc = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1", features = ["client"] }
 sequencer_service_protocol = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1" }
-programs = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1" }
+# The indexer serves the registration program's events (`getEvents`), which
+# readers rebuild the membership tree from (`src/zone`). Its RPC trait carries
+# subscriptions, so the client is jsonrpsee's WebSocket one, at the version
+# sequencer_service_rpc already resolves.
+indexer_service_rpc = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1", features = ["client"] }
+indexer_service_protocol = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1" }
+jsonrpsee = { version = "0.26", features = ["ws-client"] }
+# zone_stub's HTTP server: the axum the LEZ crates already resolve, without
+# the features none of them enables.
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+programs ={ git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1" }
 program_loader_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1" }
 borsh = { version = "1", features = ["derive"] }
 
 rln-layouts = { path = "rln-layouts" }
 
 # External dependencies
-tokio = { version = "1.50", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1.50", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 hex = "0.4.3"
 bytemuck = "1.24.0"
 rln = { version = "3.0.0", default-features = false }

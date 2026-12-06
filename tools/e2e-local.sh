@@ -6,11 +6,18 @@
 #   bash tools/e2e-local.sh [-- <extra cargo test args>]
 #
 # Everything throwaway lives under dev/e2e/ (wallet, sequencer log). The guest
-# `.bin`s must already be built and staged in
-# lez-rln/methods/guest/target/riscv32im-risc0-zkvm-elf/docker/.
+# `rln_registration.bin` must already be built: staged in
+# lez-rln/methods/guest/target/riscv32im-risc0-zkvm-elf/docker/, or in the
+# directory LEZ_RLN_GUEST_DIR names (a local build's release/ dir).
+#
+# No indexer is needed: without LEZ_RLN_INDEXER_URL the test rebuilds the
+# program's events from the sequencer's own blocks (lez-rln/src/zone/sequencer.rs).
+# With it, the test reads them from that indexer.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+GUEST_BIN="${LEZ_RLN_GUEST_DIR:-$REPO/lez-rln/methods/guest/target/riscv32im-risc0-zkvm-elf/docker}/rln_registration.bin"
+[ -s "$GUEST_BIN" ] || { echo "error: no guest binary at $GUEST_BIN; build it, or set LEZ_RLN_GUEST_DIR" >&2; exit 1; }
 E2E="$REPO/dev/e2e"
 SEQ_LOG="$E2E/sequencer.log"
 PORT="${LEZ_RLN_PORT:-3040}"
