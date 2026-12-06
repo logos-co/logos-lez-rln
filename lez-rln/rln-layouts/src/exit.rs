@@ -27,10 +27,7 @@ pub const EXIT_MEMBERSHIP_MISSING: u8 = 15;
 pub const EXIT_NOT_IN_GRACE_PERIOD: u8 = 17;
 /// Erase of a membership that has not expired.
 pub const EXIT_NOT_EXPIRED: u8 = 18;
-/// The leaf at the hinted index is not the member's (or the index is past
-/// `next_index`).
-pub const EXIT_LEAF_MISMATCH: u8 = 19;
-/// Every leaf index has been used.
+/// Every leaf index below [`crate::LEAF_CAPACITY`] has been assigned.
 pub const EXIT_TREE_FULL: u8 = 20;
 
 /// The name of an exit code, for logs and error messages.
@@ -42,7 +39,6 @@ pub fn exit_code_name(code: u32) -> Option<&'static str> {
         EXIT_MEMBERSHIP_MISSING => "MembershipMissing",
         EXIT_NOT_IN_GRACE_PERIOD => "NotInGracePeriod",
         EXIT_NOT_EXPIRED => "NotExpired",
-        EXIT_LEAF_MISMATCH => "LeafMismatch",
         EXIT_TREE_FULL => "TreeFull",
         _ => return None,
     })
@@ -60,7 +56,6 @@ mod tests {
             EXIT_MEMBERSHIP_MISSING,
             EXIT_NOT_IN_GRACE_PERIOD,
             EXIT_NOT_EXPIRED,
-            EXIT_LEAF_MISMATCH,
             EXIT_TREE_FULL,
         ];
         for (i, a) in codes.iter().enumerate() {

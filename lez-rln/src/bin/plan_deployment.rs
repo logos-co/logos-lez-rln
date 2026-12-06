@@ -19,12 +19,12 @@
 //! secret (64 hex characters): the plan then names that account as the payer
 //! to fund, in place of the one the deployment secret derives. No id changes.
 //!
-//! Run from `lez-rln/` with the guest binaries built and the plan records
-//! their image ids, which `deploy_plan` then holds a deploy to. Without them
-//! the plan records none: the ids do not depend on the code.
+//! Run from `lez-rln/` with the guest binary built and the plan records its
+//! image id, which `deploy_plan` then holds a deploy to. Without it the plan
+//! records none: the ids do not depend on the code.
 
 use logos_lez_rln::rln::{
-    client::{MERKLE_TREE_BINARY, REGISTRATION_BINARY, RegistryParams},
+    client::{RegistryParams, registration_binary},
     deploy_keys::{
         DEPLOY_NAME_ENV, DEPLOY_SECRET_FILE_ENV, DeployKeys, PAYER_KEY_FILE_ENV, payer_key_from_env,
     },
@@ -79,18 +79,12 @@ fn main() {
         None => plan,
     };
 
-    let images = image_id(REGISTRATION_BINARY).zip(image_id(MERKLE_TREE_BINARY));
-    if images.is_none() {
-        eprintln!(
-            "plan_deployment: no guest binaries at {REGISTRATION_BINARY}; the plan records no \
-             image ids"
-        );
+    let binary = registration_binary();
+    let image = image_id(&binary);
+    if image.is_none() {
+        eprintln!("plan_deployment: no guest binary at {binary}; the plan records no image id");
     }
-    let json = plan.to_json(
-        images
-            .as_ref()
-            .map(|(registration, merkle)| (registration, merkle)),
-    );
+    let json = plan.to_json(image.as_ref());
     println!(
         "{}",
         serde_json::to_string_pretty(&json).expect("a plan serializes")

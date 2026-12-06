@@ -1,21 +1,25 @@
-//! State-level tests for the RLN registration and merkle programs.
+//! State-level tests for the RLN registration program.
 //!
-//! Every test drives the real guest `.bin`s through `V03State`, the same state
+//! Every test drives the real guest `.bin` through `V03State`, the same state
 //! machine the sequencer runs, so a transaction here is delivered to its
 //! actors exactly as it would be on chain.
 //!
-//! The programs sit at fixed header accounts (`REG_ID`, `MERKLE_ID`), seeded
-//! with `V03State::with_programs_at` the way a deployer's `CreateHeader`
-//! would place them; every PDA hangs off `REG_ID`. The registry belongs to
-//! `owner()`, who signs `Initialize` at its own account, and `TREE_ID` is
-//! what the program makes of that account and `TREE_LABEL`. A transaction sends one
+//! The program sits at a fixed header account (`REG_ID`), seeded with
+//! `V03State::with_programs_at` the way a deployer's `CreateHeader` would
+//! place it; every PDA hangs off `REG_ID`. The registry belongs to `owner()`,
+//! who signs `Initialize` at its own account, and `TREE_ID` is what the
+//! program makes of that account and `TREE_LABEL`. A transaction sends one
 //! message to one actor and declares every actor the program will touch; an
 //! actor that does not exist yet is admitted by the PDA seed it is derived
 //! from, as the host client does. Chain time is the block timestamp a
 //! transaction is applied at (`TestSetup::now_ms`), and every time-dependent
 //! message carries it as `now_ms`, read just before the transaction is built,
-//! as the host client does. Leaf indices are never sent for a registration:
-//! the tree assigns them, and slash/erase find theirs by scanning the tree.
+//! as the host client does.
+//!
+//! There is no tree on chain. The config gives each registration its next
+//! leaf index and every action emits an event; `TestSetup::apply` records the
+//! events a transaction emitted, and a reader (`crate::zone::MembershipSet`)
+//! rebuilds the tree from them.
 //!
 //! Run (the suite is feature-gated; see `lez-rln/CLAUDE.md`):
 //! ```bash
@@ -29,34 +33,27 @@ pub(crate) mod fixtures {
     use borsh::BorshSerialize;
     use nssa::{
         AccountId, Actor, ActorState, PublicAccountEvidence, PublicTransaction, V03State,
+        ValidatedStateDiff,
+        error::LeeError,
         program::Program,
         public_transaction::Message as TxMessage,
         test_utils::{TestSigner, signed_by, witness_for},
     };
     use nssa_core::{
         native_token::{NATIVE_TOKEN_PROGRAM_ID, encode_balance},
-        program::PdaSeed,
+        program::{PdaSeed, TransactionEvent},
     };
-    use rln_layouts::{ConfigState, MembershipState, Message};
+    use rln_layouts::{ConfigState, MembershipState, Message, RlnEvent};
 
     use crate::{
-        merkle_tree::{ParsedTreeMain, find_leaf_index, main_seed},
-        rln::{
-            client::registration_leaf, config_seed, derive_config_account,
-            derive_membership_account, derive_tree_main_account, membership_seed,
-        },
+        rln::{config_seed, derive_config_account, derive_membership_account, membership_seed},
+        zone::decode_transaction_events,
     };
 
     // ── deployment ─────────────────────────────────────────────────────
 
     /// Header account of the registration program.
     pub const REG_ID: AccountId = AccountId::new([0xA1; 32]);
-    /// Header account of the merkle program.
-    pub const MERKLE_ID: AccountId = AccountId::new([0xB2; 32]);
-    /// A second copy of the merkle program, deployed where the config does
-    /// not point: a transaction declaring it gets nothing from the config,
-    /// which messages only the program it stores.
-    pub const ROGUE_MERKLE_ID: AccountId = AccountId::new([0xC3; 32]);
 
     /// The label the owner names its registry by: "state-tests", zero-padded.
     pub const TREE_LABEL: [u8; 32] = *b"state-tests\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
@@ -88,9 +85,13 @@ pub(crate) mod fixtures {
     /// room left over so a debit is observable.
     pub const DEFAULT_PAYER_BALANCE: u128 = 10_000_000;
 
-    // ── guest binaries ─────────────────────────────────────────────────
+    /// `fee_core::market::MAX_GAS_EXEC`: one gas per cycle, summed over every
+    /// session of a transaction.
+    pub const MAX_GAS_EXEC: u64 = 10_000_000;
 
-    /// Directory holding the guest `.bin`s under test: the `docker/` dir the
+    // ── guest binary ───────────────────────────────────────────────────
+
+    /// Directory holding the guest `.bin` under test: the `docker/` dir the
     /// deploy host reads, or `LEZ_RLN_GUEST_DIR` to test a fresh build without
     /// overwriting the artifacts `verify.sh` compares against.
     pub fn guest_binary_dir() -> PathBuf {
@@ -110,20 +111,10 @@ pub(crate) mod fixtures {
         load_program("rln_registration")
     }
 
-    pub fn load_merkle() -> Option<Program> {
-        load_program("incremental_merkle_tree")
-    }
-
-    /// Fresh state with both programs at their header accounts (and the
-    /// merkle program again at `ROGUE_MERKLE_ID`).
-    pub fn state_with_programs() -> Option<V03State> {
+    /// Fresh state with the program at its header account.
+    pub fn state_with_program() -> Option<V03State> {
         let registration = load_registration()?;
-        let merkle = load_merkle()?;
-        Some(V03State::new().with_programs_at([
-            (REG_ID, registration, true),
-            (MERKLE_ID, merkle.clone(), true),
-            (ROGUE_MERKLE_ID, merkle, true),
-        ]))
+        Some(V03State::new().with_programs_at([(REG_ID, registration, true)]))
     }
 
     // ── keys and balances ──────────────────────────────────────────────
@@ -170,12 +161,6 @@ pub(crate) mod fixtures {
         Actor::new(derive_config_account(&REG_ID, tree_id), REG_ID)
     }
 
-    /// The tree under `merkle`: the configured program, or a rogue copy a
-    /// transaction may declare but the config never messages.
-    pub fn tree_actor(tree_id: &[u8; 32], merkle: AccountId) -> Actor {
-        Actor::new(derive_tree_main_account(&REG_ID, tree_id), merkle)
-    }
-
     pub fn membership_actor(tree_id: &[u8; 32], id_commitment: &[u8; 32]) -> Actor {
         Actor::new(
             derive_membership_account(&REG_ID, tree_id, id_commitment),
@@ -206,31 +191,40 @@ pub(crate) mod fixtures {
         actor_state(state, config_actor(&TREE_ID))
     }
 
-    pub fn config(state: &V03State) -> ConfigState {
-        borsh::from_slice(&config_bytes(state)).expect("config state decodes")
+    pub fn config_of(state: &V03State, tree_id: &[u8; 32]) -> ConfigState {
+        borsh::from_slice(&actor_state(state, config_actor(tree_id))).expect("config state decodes")
     }
 
-    pub fn membership(state: &V03State, id_commitment: &[u8; 32]) -> Option<MembershipState> {
-        let bytes = actor_state(state, membership_actor(&TREE_ID, id_commitment));
+    pub fn config(state: &V03State) -> ConfigState {
+        config_of(state, &TREE_ID)
+    }
+
+    /// Overwrite the config's actor state.
+    pub fn set_config(state: &mut V03State, config: &ConfigState) {
+        let actor = config_actor(&config.tree_id);
+        let account = state.get_account_by_id(actor.account_id).with_actor_state(
+            REG_ID,
+            ActorState::from(borsh::to_vec(config).expect("config serializes")),
+        );
+        state.force_insert_account(actor.account_id, account);
+    }
+
+    pub fn membership_of(
+        state: &V03State,
+        tree_id: &[u8; 32],
+        id_commitment: &[u8; 32],
+    ) -> Option<MembershipState> {
+        let bytes = actor_state(state, membership_actor(tree_id, id_commitment));
         (!bytes.is_empty()).then(|| borsh::from_slice(&bytes).expect("membership state decodes"))
     }
 
-    pub fn tree_state(state: &V03State) -> Vec<u8> {
-        actor_state(state, tree_actor(&TREE_ID, MERKLE_ID))
+    pub fn membership(state: &V03State, id_commitment: &[u8; 32]) -> Option<MembershipState> {
+        membership_of(state, &TREE_ID, id_commitment)
     }
 
-    pub fn tree_header(state: &V03State) -> ParsedTreeMain {
-        ParsedTreeMain::from_bytes(&tree_state(state))
-    }
-
-    /// Where the live membership of `id_commitment` sits in the tree, found
-    /// by scanning for its leaf.
+    /// The leaf index the live membership of `id_commitment` records.
     pub fn leaf_index_of(state: &V03State, id_commitment: &[u8; 32]) -> Option<u64> {
-        let rate_limit = membership(state, id_commitment)?.rate_limit;
-        find_leaf_index(
-            &tree_state(state),
-            &registration_leaf(id_commitment, rate_limit),
-        )
+        membership(state, id_commitment).map(|m| m.leaf_index)
     }
 
     // ── transactions ───────────────────────────────────────────────────
@@ -274,7 +268,6 @@ pub(crate) mod fixtures {
         (min_rate_limit, max_rate_limit): (u64, u64),
     ) -> Message {
         Message::Initialize {
-            merkle_program_id: *MERKLE_ID.value(),
             tree_label: TREE_LABEL,
             price_per_unit: PRICE_PER_UNIT,
             treasury_account_id: *treasury_id.value(),
@@ -329,23 +322,6 @@ pub(crate) mod fixtures {
         )
     }
 
-    /// `InitializeMerkleTree` for `tree_id`, declaring the tree under
-    /// `merkle`. The tree is admitted by the seed the config grants it.
-    pub fn init_tree_tx(
-        state: &V03State,
-        tree_id: &[u8; 32],
-        merkle: AccountId,
-    ) -> PublicTransaction {
-        public_tx(
-            state,
-            config_actor(tree_id),
-            vec![config_actor(tree_id), tree_actor(tree_id, merkle)],
-            Vec::new(),
-            Message::InitializeMerkleTree { tree_id: *tree_id },
-            &[],
-        )
-    }
-
     pub struct TestSetup {
         pub state: V03State,
         /// Where the price is credited: a plain keyed account that exists on
@@ -358,33 +334,66 @@ pub(crate) mod fixtures {
         /// Chain time: the timestamp of the block every transaction is
         /// applied in, and the `now_ms` time-dependent messages carry.
         pub now_ms: u64,
+        /// Every event of the registration program a transaction applied
+        /// through this setup emitted, in order: what a reader of this chain
+        /// sees.
+        pub events: Vec<RlnEvent>,
     }
 
     impl TestSetup {
-        /// Apply `tx` in a block at `now_ms`.
-        pub fn apply(&mut self, tx: &PublicTransaction) -> Result<(), nssa::error::LeeError> {
-            self.state
-                .transition_from_public_transaction(tx, 1, self.now_ms)
-                .map(drop)
+        /// Apply `tx` in a block at `now_ms`; on success record the program's
+        /// events and return every event the transaction emitted, of any
+        /// program.
+        pub fn apply_raw(
+            &mut self,
+            tx: &PublicTransaction,
+        ) -> Result<Vec<TransactionEvent>, LeeError> {
+            let raw = self
+                .state
+                .transition_from_public_transaction(tx, 1, self.now_ms)?;
+            self.record(&raw);
+            Ok(raw)
+        }
+
+        /// Apply `tx` in a block at `now_ms`; on success record and return
+        /// the registration program's events.
+        pub fn apply(&mut self, tx: &PublicTransaction) -> Result<Vec<RlnEvent>, LeeError> {
+            let raw = self
+                .state
+                .transition_from_public_transaction(tx, 1, self.now_ms)?;
+            Ok(self.record(&raw))
+        }
+
+        /// Include `tx` the way a sequencer does, under a `MAX_GAS_EXEC`
+        /// declaration: a chargeable failure is kept in the block, its signers'
+        /// nonces advance, and its effects — events included — are dropped.
+        /// Returns the revert message, if any, and the program's events.
+        pub fn include(&mut self, tx: &PublicTransaction) -> (Option<String>, Vec<RlnEvent>) {
+            let (charge, diff) = ValidatedStateDiff::from_public_transaction_metered(
+                tx,
+                &self.state,
+                1,
+                self.now_ms,
+                MAX_GAS_EXEC,
+            );
+            let diff = diff.expect("a correct proposer includes the transaction");
+            let raw = self
+                .state
+                .apply_state_diff(diff)
+                .expect("an included transaction's diff applies");
+            (charge.revert, self.record(&raw))
+        }
+
+        fn record(&mut self, raw: &[TransactionEvent]) -> Vec<RlnEvent> {
+            let events = decode_transaction_events(&REG_ID, raw)
+                .expect("the program emits only events a reader decodes");
+            self.events.extend(events.iter().cloned());
+            events
         }
     }
 
-    /// Programs deployed, payer funded, treasury existing, config written —
-    /// tree NOT initialized.
-    pub fn setup_config_only(
-        max_total_rate_limit: u64,
-        active_duration_sec: u32,
-        grace_period_duration_sec: u32,
-    ) -> Option<TestSetup> {
-        setup_config_only_with_bounds(
-            max_total_rate_limit,
-            active_duration_sec,
-            grace_period_duration_sec,
-            (DEFAULT_MIN_RATE_LIMIT, DEFAULT_MAX_RATE_LIMIT),
-        )
-    }
-
-    pub fn setup_config_only_with_bounds(
+    /// Program deployed, payer funded, treasury existing, config written.
+    pub fn setup_with_bounds_and(
         max_total_rate_limit: u64,
         active_duration_sec: u32,
         grace_period_duration_sec: u32,
@@ -392,7 +401,7 @@ pub(crate) mod fixtures {
     ) -> Option<TestSetup> {
         let (_, treasury_id) = keypair(1);
         let (payer_key, payer_id) = keypair(2);
-        let mut state = state_with_programs()?.with_empty_public_accounts([treasury_id]);
+        let mut state = state_with_program()?.with_empty_public_accounts([treasury_id]);
         fund_native(&mut state, &payer_id, DEFAULT_PAYER_BALANCE);
         let mut setup = TestSetup {
             state,
@@ -400,6 +409,7 @@ pub(crate) mod fixtures {
             payer_id,
             payer_key,
             now_ms: GENESIS_TIMESTAMP_MS,
+            events: Vec::new(),
         };
         let tx = init_config_tx(
             &setup.state,
@@ -413,22 +423,17 @@ pub(crate) mod fixtures {
         Some(setup)
     }
 
-    /// Programs deployed, payer funded, config and tree initialized.
     pub fn setup_with(
         max_total_rate_limit: u64,
         active_duration_sec: u32,
         grace_period_duration_sec: u32,
     ) -> Option<TestSetup> {
-        let mut setup = setup_config_only(
+        setup_with_bounds_and(
             max_total_rate_limit,
             active_duration_sec,
             grace_period_duration_sec,
-        )?;
-        let tx = init_tree_tx(&setup.state, &TREE_ID, MERKLE_ID);
-        setup
-            .apply(&tx)
-            .expect("InitializeMerkleTree should succeed");
-        Some(setup)
+            (DEFAULT_MIN_RATE_LIMIT, DEFAULT_MAX_RATE_LIMIT),
+        )
     }
 
     pub fn setup() -> Option<TestSetup> {
@@ -441,17 +446,12 @@ pub(crate) mod fixtures {
 
     /// A registry accepting `min..=max` with every other knob at its default.
     pub fn setup_with_bounds(min_rate_limit: u64, max_rate_limit: u64) -> Option<TestSetup> {
-        let mut setup = setup_config_only_with_bounds(
+        setup_with_bounds_and(
             DEFAULT_MAX_TOTAL_RATE_LIMIT,
             DEFAULT_ACTIVE_DURATION_SEC,
             DEFAULT_GRACE_PERIOD_DURATION_SEC,
             (min_rate_limit, max_rate_limit),
-        )?;
-        let tx = init_tree_tx(&setup.state, &TREE_ID, MERKLE_ID);
-        setup
-            .apply(&tx)
-            .expect("InitializeMerkleTree should succeed");
-        Some(setup)
+        )
     }
 
     /// `Register` as the host client sends it: paid by the setup's payer,
@@ -467,12 +467,11 @@ pub(crate) mod fixtures {
     }
 
     /// A `Register` transaction signed by `payer_key`, declaring `treasury`
-    /// as the price's destination and the tree under `merkle`.
+    /// as the price's destination.
     pub fn register_tx_to(
         state: &V03State,
         payer_key: &TestSigner,
         treasury: &AccountId,
-        merkle: AccountId,
         msg: Message,
     ) -> PublicTransaction {
         let Message::Register {
@@ -490,7 +489,6 @@ pub(crate) mod fixtures {
             vec![
                 config_actor(&tree_id),
                 membership_actor(&tree_id, &id_commitment),
-                tree_actor(&tree_id, merkle),
                 Actor::native_balance(AccountId::new(payer)),
                 Actor::native_balance(*treasury),
             ],
@@ -501,13 +499,7 @@ pub(crate) mod fixtures {
     }
 
     pub fn register_tx(setup: &TestSetup, msg: Message) -> PublicTransaction {
-        register_tx_to(
-            &setup.state,
-            &setup.payer_key,
-            &setup.treasury_id,
-            MERKLE_ID,
-            msg,
-        )
+        register_tx_to(&setup.state, &setup.payer_key, &setup.treasury_id, msg)
     }
 
     /// Register `id_commitment`; panics on failure.
@@ -516,17 +508,11 @@ pub(crate) mod fixtures {
         setup.apply(&tx).expect("Register should succeed");
     }
 
-    /// `Slash` with the leaf index found by scanning, as the host does.
-    pub fn slash_msg(
-        state: &V03State,
-        identity_secret: [u8; 32],
-        id_commitment: [u8; 32],
-    ) -> Message {
+    pub fn slash_msg(identity_secret: [u8; 32], id_commitment: [u8; 32]) -> Message {
         Message::Slash {
             tree_id: TREE_ID,
             id_commitment,
             identity_secret,
-            leaf_index: leaf_index_of(state, &id_commitment).unwrap_or(0),
         }
     }
 
@@ -546,7 +532,6 @@ pub(crate) mod fixtures {
             vec![
                 membership_actor(&tree_id, &id_commitment),
                 config_actor(&tree_id),
-                tree_actor(&tree_id, MERKLE_ID),
             ],
             Vec::new(),
             msg,
@@ -593,7 +578,6 @@ pub(crate) mod fixtures {
         Message::Erase {
             tree_id: TREE_ID,
             id_commitment,
-            leaf_index: leaf_index_of(&setup.state, &id_commitment).unwrap_or(0),
             now_ms: setup.now_ms,
         }
     }
@@ -613,26 +597,11 @@ pub(crate) mod fixtures {
             vec![
                 membership_actor(&tree_id, &id_commitment),
                 config_actor(&tree_id),
-                tree_actor(&tree_id, MERKLE_ID),
             ],
             Vec::new(),
             msg,
             &[],
         )
-    }
-
-    /// The tree's seed as evidence, for tests that must admit it themselves.
-    pub fn tree_evidence(tree_id: &[u8; 32]) -> PublicAccountEvidence {
-        pda_evidence(main_seed(tree_id))
-    }
-
-    /// Overwrite the tree's actor state.
-    pub fn set_tree_state(state: &mut V03State, data: Vec<u8>) {
-        let tree = tree_actor(&TREE_ID, MERKLE_ID);
-        let account = state
-            .get_account_by_id(tree.account_id)
-            .with_actor_state(MERKLE_ID, ActorState::from(data));
-        state.force_insert_account(tree.account_id, account);
     }
 }
 
@@ -640,35 +609,29 @@ pub(crate) mod fixtures {
 mod tests {
     use nssa::{AccountId, Actor, PublicTransaction, V03State, error::LeeError};
     use rand_chacha::ChaCha20Rng;
-    use rln::prelude::{
-        Fr, Hasher, IdentityKeys, PoseidonHash, RLNMerkleProof, RLNWitnessInput, hash_to_field_le,
-    };
+    use rln::prelude::{Fr, Hasher, IdentityKeys, PoseidonHash, RLNWitnessInput, hash_to_field_le};
     use rln_layouts::{
-        CLOCK_CLAIM_TOLERANCE_MS, MerkleMessage, Message, OFFSET_NEXT_INDEX, OFFSET_TREE_DATA,
-        SPARSE_ENTRY_LEN, TREE_LEAVES, TREE_SHARD_MAX_BYTES, config_seed,
-        exit::{EXIT_LEAF_MISMATCH, EXIT_MEMBERSHIP_EXISTS, EXIT_TREE_FULL, exit_code_name},
+        CLOCK_CLAIM_TOLERANCE_MS, LEAF_CAPACITY, Message, config_seed,
+        events::{Erased, Extended, Registered, RlnEvent, Slashed},
+        exit::{EXIT_MEMBERSHIP_EXISTS, EXIT_RATE_LIMIT_FULL, EXIT_TREE_FULL, exit_code_name},
         label_seed, owner_tree_id,
     };
 
     use super::fixtures::*;
     use crate::{
         fr_bytes::{bytes_le_to_fr, fr_to_bytes_le},
-        merkle_tree::{MerkleProof, cached_defaults, find_leaf_index, merkle_proof, node_hash},
+        proof_circuit::{CIRCUIT_DEPTH, zero_ladder},
         rln::{
             CONFIG_OFFSET_ACTIVE_DURATION, CONFIG_OFFSET_CURRENT_TOTAL_RATE_LIMIT,
             CONFIG_OFFSET_GRACE_PERIOD_DURATION, CONFIG_OFFSET_MAX_RATE_LIMIT,
-            CONFIG_OFFSET_MAX_TOTAL_RATE_LIMIT, CONFIG_OFFSET_MERKLE_PROGRAM_ID,
-            CONFIG_OFFSET_MIN_RATE_LIMIT, CONFIG_OFFSET_PRICE_PER_UNIT,
+            CONFIG_OFFSET_MAX_TOTAL_RATE_LIMIT, CONFIG_OFFSET_MIN_RATE_LIMIT,
+            CONFIG_OFFSET_NEXT_INDEX, CONFIG_OFFSET_PRICE_PER_UNIT,
             CONFIG_OFFSET_TOTAL_REGISTRATIONS, CONFIG_OFFSET_TREASURY_ACCOUNT_ID,
-            CONFIG_OFFSET_TREE_ID, CONFIG_SIZE, MEMBERSHIP_SIZE, TREE_DEPTH,
-            client::registration_leaf, derive_config_account, derive_membership_account,
-            derive_tree_main_account,
+            CONFIG_OFFSET_TREE_ID, CONFIG_SIZE, MEMBERSHIP_SIZE, client::registration_leaf,
+            derive_config_account, derive_membership_account,
         },
+        zone::{Change, MembershipSet, MerkleProof, for_registry, proof_to_circuit},
     };
-
-    /// `fee_core::market::MAX_GAS_EXEC`: one gas per cycle, summed over every
-    /// session of a transaction.
-    const MAX_GAS_EXEC: u64 = 10_000_000;
 
     /// Cycles a whole transaction costs against `setup`, all sessions summed.
     fn whole_tx_cycles(setup: &TestSetup, tx: &PublicTransaction) -> u64 {
@@ -702,13 +665,16 @@ mod tests {
     }
 
     fn setup_or_skip() -> TestSetup {
-        setup().expect(
-            "guest .bins must be built and staged in methods/guest/target/riscv32im-risc0-zkvm-elf/docker/",
-        )
+        setup().unwrap_or_else(|| {
+            panic!(
+                "the guest .bin must be built and staged in {:?} (or LEZ_RLN_GUEST_DIR)",
+                guest_binary_dir()
+            )
+        })
     }
 
     /// `result` is a guest halting with exit `code`.
-    fn assert_exit(result: Result<(), LeeError>, code: u8, what: &str) {
+    fn assert_exit<T: std::fmt::Debug>(result: Result<T, LeeError>, code: u8, what: &str) {
         match result {
             Err(LeeError::ProgramExitedWithCode { code: got, .. }) => assert_eq!(
                 got,
@@ -733,18 +699,46 @@ mod tests {
         }};
     }
 
+    /// The membership set a reader of this chain derives from its events.
+    fn reader(setup: &TestSetup) -> MembershipSet {
+        MembershipSet::from_events(CIRCUIT_DEPTH, for_registry(&TREE_ID, &setup.events))
+            .expect("the chain's events apply cleanly")
+    }
+
+    fn rate_commitment_fr(id_commitment: &[u8; 32], rate_limit: u64) -> Fr {
+        bytes_le_to_fr(&registration_leaf(id_commitment, rate_limit)).expect("valid leaf")
+    }
+
+    /// Leaves a `dense_root` takes, from index 0.
+    const DENSE_LEAVES: usize = 16;
+
+    /// The root of a depth-`CIRCUIT_DEPTH` tree holding `leaves` from index
+    /// 0 and nothing after them, computed independently of `MembershipSet`:
+    /// the first `DENSE_LEAVES` hashed level by level, then folded with the
+    /// empty subtree of each height above.
+    fn dense_root(leaves: &[Fr]) -> [u8; 32] {
+        assert!(leaves.len() <= DENSE_LEAVES);
+        let mut level: Vec<Fr> = (0..DENSE_LEAVES)
+            .map(|i| leaves.get(i).copied().unwrap_or(Fr::from(0u64)))
+            .collect();
+        let mut height = 0;
+        while level.len() > 1 {
+            level = level
+                .chunks(2)
+                .map(|pair| Hasher::<PoseidonHash>::hash_pair(pair[0], pair[1]))
+                .collect();
+            height += 1;
+        }
+        let mut root = level[0];
+        for empty in &zero_ladder()[height..CIRCUIT_DEPTH] {
+            root = Hasher::<PoseidonHash>::hash_pair(root, *empty);
+        }
+        fr_to_bytes_le(&root)
+    }
+
     // ====================================================================
     // Program loading and PDAs
     // ====================================================================
-
-    #[test]
-    fn test_merkle_tree_program_loads() {
-        assert!(
-            load_merkle().is_some(),
-            "merkle .bin must be built and staged in {:?}",
-            guest_binary_dir()
-        );
-    }
 
     #[test]
     fn test_rln_registration_program_loads() {
@@ -756,81 +750,18 @@ mod tests {
     }
 
     #[test]
-    fn test_all_registration_pdas_are_distinct() {
+    fn test_registration_pdas_are_distinct() {
         let config = derive_config_account(&REG_ID, &TREE_ID);
-        let tree_main = derive_tree_main_account(&REG_ID, &TREE_ID);
         let membership = derive_membership_account(&REG_ID, &TREE_ID, &valid_field_element(0x42));
-        assert_ne!(tree_main, config);
-        assert_ne!(tree_main, membership);
         assert_ne!(config, membership);
-        for id in [config, tree_main, membership] {
+        for id in [config, membership] {
             assert_ne!(id, REG_ID);
-            assert_ne!(id, MERKLE_ID);
         }
-    }
-
-    // ====================================================================
-    // Direct merkle messages: only the registration program's PDA grant
-    // authorizes the tree account.
-    // ====================================================================
-
-    #[test]
-    fn test_direct_merkle_init_blocked_by_authorization() {
-        let mut setup = setup_config_only(
-            DEFAULT_MAX_TOTAL_RATE_LIMIT,
-            DEFAULT_ACTIVE_DURATION_SEC,
-            DEFAULT_GRACE_PERIOD_DURATION_SEC,
-        )
-        .expect("programs should load");
-        // Admitted by evidence, so authorization is what refuses it.
-        let tx = public_tx(
-            &setup.state,
-            tree_actor(&TREE_ID, MERKLE_ID),
-            vec![tree_actor(&TREE_ID, MERKLE_ID)],
-            vec![tree_evidence(&TREE_ID)],
-            MerkleMessage::Initialize,
-            &[],
-        );
-        let result = setup.apply(&tx);
-        assert!(
-            matches!(result, Err(LeeError::ProgramExecutionFailed(_))),
-            "direct merkle init must fail in the guest: tree_main is not authorized, got {result:?}"
-        );
-        assert!(tree_state(&setup.state).is_empty());
-    }
-
-    #[test]
-    fn test_direct_merkle_insert_blocked_by_authorization() {
-        let mut setup = setup_or_skip();
-        let before = tree_state(&setup.state);
-        let tx = public_tx(
-            &setup.state,
-            tree_actor(&TREE_ID, MERKLE_ID),
-            vec![tree_actor(&TREE_ID, MERKLE_ID)],
-            Vec::new(),
-            MerkleMessage::Insert {
-                leaf: valid_field_element(0x42),
-            },
-            &[],
-        );
-        let result = setup.apply(&tx);
-        assert!(
-            matches!(result, Err(LeeError::ProgramExecutionFailed(_))),
-            "direct merkle insert must fail in the guest: tree_main is not authorized, got {result:?}"
-        );
-        assert_eq!(tree_state(&setup.state), before);
     }
 
     // ====================================================================
     // Initialization
     // ====================================================================
-
-    #[test]
-    fn test_registration_init_succeeds() {
-        let setup = setup_or_skip();
-        assert!(!config_bytes(&setup.state).is_empty());
-        assert!(!tree_state(&setup.state).is_empty());
-    }
 
     #[test]
     fn test_registration_init_creates_config() {
@@ -849,10 +780,6 @@ mod tests {
         let u64_at = |off: usize| u64::from_le_bytes(data[off..off + 8].try_into().unwrap());
         let u32_at = |off: usize| u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
 
-        assert_eq!(
-            &data[CONFIG_OFFSET_MERKLE_PROGRAM_ID..CONFIG_OFFSET_MERKLE_PROGRAM_ID + 32],
-            MERKLE_ID.value()
-        );
         assert_eq!(
             &data[CONFIG_OFFSET_TREE_ID..CONFIG_OFFSET_TREE_ID + 32],
             &TREE_ID
@@ -885,26 +812,14 @@ mod tests {
         );
         assert_eq!(u64_at(CONFIG_OFFSET_MIN_RATE_LIMIT), DEFAULT_MIN_RATE_LIMIT);
         assert_eq!(u64_at(CONFIG_OFFSET_MAX_RATE_LIMIT), DEFAULT_MAX_RATE_LIMIT);
+        assert_eq!(u64_at(CONFIG_OFFSET_NEXT_INDEX), 0, "no leaf assigned yet");
     }
 
+    /// Initialize writes the config and changes no member: no event.
     #[test]
-    fn test_registration_init_creates_tree_main() {
+    fn initialize_emits_no_event() {
         let setup = setup_or_skip();
-        let tree = tree_state(&setup.state);
-
-        assert_eq!(
-            tree.len(),
-            OFFSET_TREE_DATA,
-            "a fresh tree is the header plus cached defaults, with no sparse map yet"
-        );
-        let header = tree_header(&setup.state);
-        assert_eq!(header.depth as usize, TREE_DEPTH);
-        assert_eq!(header.next_index, 0);
-        assert_eq!(
-            header.root,
-            cached_defaults(&tree)[0],
-            "an empty tree's root is the root level's default"
-        );
+        assert!(setup.events.is_empty(), "{:?}", setup.events);
     }
 
     #[test]
@@ -936,11 +851,11 @@ mod tests {
         assert_eq!(TREE_ID, owner_tree_id(owner_id.value(), &TREE_LABEL));
     }
 
-    /// Programs deployed and the treasury existing: nothing initialized.
+    /// The program deployed and the treasury existing: nothing initialized.
     fn bare_state() -> (V03State, AccountId) {
         let (_, treasury_id) = keypair(1);
-        let state = state_with_programs()
-            .expect("programs should load")
+        let state = state_with_program()
+            .expect("the program should load")
             .with_empty_public_accounts([treasury_id]);
         (state, treasury_id)
     }
@@ -978,8 +893,8 @@ mod tests {
 
     /// SECURITY (registry squatting): `Initialize` used to go straight to the
     /// config, unsigned, so whoever knew a tree id could initialize it first
-    /// with a treasury and a merkle program of their own. A config is a PDA:
-    /// nothing signs for it, and the program now refuses the route.
+    /// with a treasury of their own. A config is a PDA: nothing signs for it,
+    /// and the program refuses the route.
     #[test]
     fn an_unsigned_initialize_at_the_config_is_refused() {
         let (mut state, treasury_id) = bare_state();
@@ -1006,8 +921,8 @@ mod tests {
         let (_, treasury_id) = keypair(1);
         let (_, owner_id) = owner();
         // The owner exists on chain, so admission is not what refuses it.
-        let mut state = state_with_programs()
-            .expect("programs should load")
+        let mut state = state_with_program()
+            .expect("the program should load")
             .with_empty_public_accounts([treasury_id, owner_id]);
         let tx = public_tx(
             &state,
@@ -1061,9 +976,7 @@ mod tests {
         state
             .transition_from_public_transaction(&own, 1, GENESIS_TIMESTAMP_MS)
             .expect("anyone may initialize a registry of their own");
-        let theirs: rln_layouts::ConfigState =
-            borsh::from_slice(&actor_state(&state, config_actor(&squatter_tree)))
-                .expect("config state decodes");
+        let theirs = config_of(&state, &squatter_tree);
         assert_eq!(theirs.tree_id, squatter_tree);
         assert_eq!(theirs.treasury_account_id, *squatter_treasury.value());
         assert!(config_bytes(&state).is_empty());
@@ -1082,7 +995,7 @@ mod tests {
         assert_eq!(config(&state).treasury_account_id, *treasury_id.value());
     }
 
-    /// One owner, two labels: two registries on the same programs.
+    /// One owner, two labels: two registries on the same program.
     #[test]
     fn one_owner_holds_a_registry_per_label() {
         let (mut state, treasury_id) = bare_state();
@@ -1100,90 +1013,41 @@ mod tests {
                 .expect("Initialize should succeed");
         }
         assert_eq!(config(&state).tree_id, TREE_ID);
-        let other: rln_layouts::ConfigState =
-            borsh::from_slice(&actor_state(&state, config_actor(&other_tree)))
-                .expect("config state decodes");
-        assert_eq!(other.tree_id, other_tree);
-    }
-
-    /// SECURITY (callee substitution): the config messages the merkle program
-    /// it stores, and grants the tree's PDA to that one alone. A transaction
-    /// declaring another copy of the merkle program gets nothing.
-    #[test]
-    fn test_init_merkle_messages_only_the_configured_program() {
-        let mut setup = setup_config_only(
-            DEFAULT_MAX_TOTAL_RATE_LIMIT,
-            DEFAULT_ACTIVE_DURATION_SEC,
-            DEFAULT_GRACE_PERIOD_DURATION_SEC,
-        )
-        .expect("programs should load");
-
-        // A tree_id whose config was never initialized has no config to act.
-        let orphan_tree = [0x99u8; 32];
-        let orphan = init_tree_tx(&setup.state, &orphan_tree, MERKLE_ID);
-        assert!(
-            setup.apply(&orphan).is_err(),
-            "InitializeMerkleTree without an initialized config must fail"
-        );
-
-        // A real merkle program, deployed, but not the configured one: the
-        // config's message goes to the configured program's actor, which the
-        // transaction did not declare.
-        let rogue = init_tree_tx(&setup.state, &TREE_ID, ROGUE_MERKLE_ID);
-        assert!(
-            setup.apply(&rogue).is_err(),
-            "InitializeMerkleTree declaring an unconfigured merkle program must fail"
-        );
-        assert!(
-            actor_state(&setup.state, tree_actor(&TREE_ID, ROGUE_MERKLE_ID)).is_empty(),
-            "the rogue program must not have been granted the tree account"
-        );
-        assert!(tree_state(&setup.state).is_empty());
-
-        // Positive control: the configured program is accepted.
-        let honest = init_tree_tx(&setup.state, &TREE_ID, MERKLE_ID);
-        setup
-            .apply(&honest)
-            .expect("the configured merkle program is accepted");
-        assert_eq!(tree_header(&setup.state).next_index, 0);
-    }
-
-    /// SECURITY (tree reset): replaying InitializeMerkleTree must not reset a
-    /// live tree. Public transactions need no signature, so the merkle
-    /// program's empty-state check is the only thing between anyone and a
-    /// tree wipe that would invalidate every member's proof while their
-    /// memberships survive.
-    #[test]
-    fn test_initialize_merkle_tree_cannot_reset_a_live_tree() {
-        let mut setup = setup_or_skip();
-        register(&mut setup, valid_field_element(0x42), 300);
-
-        let before = tree_state(&setup.state);
-        assert_eq!(tree_header(&setup.state).next_index, 1);
-
-        let attack = init_tree_tx(&setup.state, &TREE_ID, MERKLE_ID);
-        let result = setup.apply(&attack);
-        assert!(
-            result.is_err(),
-            "re-initializing a live tree must fail, got {result:?}"
-        );
-        assert_eq!(
-            tree_state(&setup.state),
-            before,
-            "the rejected reset must leave the tree byte-identical"
-        );
+        assert_eq!(config_of(&state, &other_tree).tree_id, other_tree);
     }
 
     // ====================================================================
     // Register
     // ====================================================================
 
+    /// A register emits exactly one event, from this program, carrying the
+    /// commitment, the rate limit, the expiry the membership now has and the
+    /// leaf index the config assigned.
     #[test]
-    fn test_register_succeeds() {
+    fn test_register_emits_registered() {
         let mut setup = setup_or_skip();
-        let tx = register_tx(&setup, register_msg(&setup, valid_field_element(0x42), 300));
-        let result = setup.apply(&tx);
-        assert!(result.is_ok(), "Register should succeed: {result:?}");
+        let idc = valid_field_element(0x42);
+        let tx = register_tx(&setup, register_msg(&setup, idc, 300));
+        let raw = setup.apply_raw(&tx).expect("Register should succeed");
+
+        let ours: Vec<_> = raw.iter().filter(|e| e.account_id == REG_ID).collect();
+        assert_eq!(ours.len(), 1, "exactly one registration-program event");
+        assert_eq!(ours[0].event.selector, Registered::SELECTOR);
+        let event = Registered::from_bytes(&ours[0].event.data).expect("Registered decodes");
+        let m = membership(&setup.state, &idc).expect("membership");
+        assert_eq!(
+            event,
+            Registered {
+                tree_id: TREE_ID,
+                id_commitment: idc,
+                rate_limit: 300,
+                expiry_timestamp_ms: GENESIS_TIMESTAMP_MS + ACTIVE_MS + GRACE_MS,
+                leaf_index: 0,
+            }
+        );
+        assert_eq!(event.expiry_timestamp_ms, m.expiry_timestamp_ms());
+        assert_eq!(event.leaf_index, m.leaf_index);
+        assert_eq!(config(&setup.state).next_index, 1);
     }
 
     #[test]
@@ -1192,21 +1056,6 @@ mod tests {
         assert_eq!(config(&setup.state).total_registrations, 0);
         register(&mut setup, valid_field_element(0x42), 300);
         assert_eq!(config(&setup.state).total_registrations, 1);
-    }
-
-    #[test]
-    fn test_register_inserts_leaf() {
-        let mut setup = setup_or_skip();
-        let root_before = tree_header(&setup.state).root;
-        register(&mut setup, valid_field_element(0x42), 300);
-
-        let header = tree_header(&setup.state);
-        assert_eq!(header.next_index, 1);
-        assert_ne!(header.root, root_before, "the root must move");
-        assert_eq!(
-            header.root_history[0], root_before,
-            "the replaced root heads the root history"
-        );
     }
 
     #[test]
@@ -1220,7 +1069,7 @@ mod tests {
             MEMBERSHIP_SIZE
         );
         let m = membership(&setup.state, &id_commitment).expect("membership state exists");
-        assert_eq!(leaf_index_of(&setup.state, &id_commitment), Some(0));
+        assert_eq!(m.leaf_index, 0);
         assert_eq!(m.rate_limit, 300);
         assert_eq!(m.id_commitment, id_commitment);
         assert_eq!(
@@ -1234,47 +1083,57 @@ mod tests {
         );
     }
 
-    /// The tree state stores one sparse entry per populated node and nothing
-    /// else, so a full tree is `TREE_SHARD_MAX_BYTES`, which `rln_layouts`
-    /// const-asserts under its own `SHARD_MAX_BYTES`.
+    /// The config numbers registrations 0, 1, 2…: each membership records
+    /// its index and each `Registered` event carries it.
     #[test]
-    fn tree_state_stores_exactly_the_populated_nodes() {
+    fn registrations_take_consecutive_leaf_indices() {
         let mut setup = setup_or_skip();
-        let size = |nodes: usize| OFFSET_TREE_DATA + 2 + nodes * SPARSE_ENTRY_LEN;
-
-        register(&mut setup, valid_field_element(0x41), 100);
-        assert_eq!(
-            tree_state(&setup.state).len(),
-            size(TREE_DEPTH + 1),
-            "one leaf stores exactly its root-to-leaf path"
-        );
-
-        // Leaf 1 shares every ancestor with leaf 0: one new node.
-        register(&mut setup, valid_field_element(0x42), 100);
-        assert_eq!(tree_state(&setup.state).len(), size(TREE_DEPTH + 2));
-        assert_eq!(size(rln_layouts::TREE_NODES), TREE_SHARD_MAX_BYTES);
+        let ids: Vec<[u8; 32]> = (1u8..=3).map(valid_field_element).collect();
+        for idc in &ids {
+            register(&mut setup, *idc, 100);
+        }
+        for (index, idc) in ids.iter().enumerate() {
+            assert_eq!(leaf_index_of(&setup.state, idc), Some(index as u64));
+        }
+        let indices: Vec<u64> = setup
+            .events
+            .iter()
+            .map(|e| {
+                let RlnEvent::Registered(r) = e else {
+                    panic!("only registrations happened, got {e:?}");
+                };
+                r.leaf_index
+            })
+            .collect();
+        assert_eq!(indices, vec![0, 1, 2]);
+        assert_eq!(config(&setup.state).next_index, 3);
     }
 
-    /// `next_index` only advances, and an index past the last leaf aliases
-    /// live nodes and produces a wrong root without failing. The merkle insert
-    /// refuses it, and the whole registration with it.
+    /// `next_index` only advances, and a reader's tree has no leaf past
+    /// `LEAF_CAPACITY - 1`: the last index is assigned, and then register
+    /// refuses with an exit code (a stale view, charged what it ran).
     #[test]
-    fn register_is_refused_once_every_leaf_index_is_used() {
+    fn register_is_refused_once_every_leaf_index_is_assigned() {
         let mut setup = setup_or_skip();
+        let mut last = config(&setup.state);
+        last.next_index = LEAF_CAPACITY - 1;
+        set_config(&mut setup.state, &last);
 
-        let mut data = tree_state(&setup.state);
-        data[OFFSET_NEXT_INDEX..OFFSET_NEXT_INDEX + 8].copy_from_slice(&TREE_LEAVES.to_le_bytes());
-        set_tree_state(&mut setup.state, data);
+        let idc = valid_field_element(0xC1);
+        register(&mut setup, idc, 100);
+        assert_eq!(leaf_index_of(&setup.state, &idc), Some(LEAF_CAPACITY - 1));
+        assert_eq!(config(&setup.state).next_index, LEAF_CAPACITY);
 
         let idc = valid_field_element(0xC2);
         let tx = register_tx(&setup, register_msg(&setup, idc, 100));
         assert_exit(
             setup.apply(&tx),
             EXIT_TREE_FULL,
-            "a registration past the last leaf",
+            "a registration past the last leaf index",
         );
         assert!(membership(&setup.state, &idc).is_none());
-        assert_eq!(config(&setup.state).total_registrations, 0);
+        assert_eq!(config(&setup.state).next_index, LEAF_CAPACITY);
+        assert_eq!(config(&setup.state).total_registrations, 1);
     }
 
     /// The config reaches the new membership by a sync message carrying its
@@ -1291,7 +1150,6 @@ mod tests {
             vec![
                 config_actor(&TREE_ID),
                 membership_actor(&TREE_ID, &id_commitment),
-                tree_actor(&TREE_ID, MERKLE_ID),
                 Actor::native_balance(setup.payer_id),
                 Actor::native_balance(setup.treasury_id),
             ],
@@ -1305,8 +1163,48 @@ mod tests {
         assert!(membership(&setup.state, &id_commitment).is_some());
     }
 
-    /// The membership init guard is the ONLY duplicate check: neither the
-    /// register handler nor the merkle insert dedupes.
+    /// The payer signs, but its native actor is declared without authority (a
+    /// wallet mention whose `authorizes` is unset): no grant over its balance
+    /// reaches the native program, so the price is not debited and nothing
+    /// registers.
+    #[test]
+    fn register_rejects_a_signing_payer_that_does_not_authorize() {
+        use nssa::{
+            Authority, program::Program, public_transaction::Message as TxMessage,
+            test_utils::witness_for,
+        };
+
+        let mut setup = setup_or_skip();
+        let id_commitment = valid_field_element(0x42);
+        let payer = setup.payer_id;
+        let message = TxMessage::new(
+            config_actor(&TREE_ID),
+            Program::serialize_message(register_msg(&setup, id_commitment, 300))
+                .expect("message serializes"),
+            vec![
+                (config_actor(&TREE_ID), Authority::None),
+                (membership_actor(&TREE_ID, &id_commitment), Authority::None),
+                (Actor::native_balance(payer), Authority::None),
+                (Actor::native_balance(setup.treasury_id), Authority::None),
+            ],
+            std::collections::BTreeMap::from([(payer, setup.state.get_account_by_id(payer).nonce)]),
+            None,
+            vec![],
+        );
+        let witness = witness_for(&message, &[&setup.payer_key]);
+        let tx = PublicTransaction::new(message, witness);
+        let result = setup.apply(&tx);
+        assert!(
+            format!("{result:?}").contains("UnauthorizedSender"),
+            "a payer that does not authorize must not be debited, got {result:?}"
+        );
+        assert_eq!(native_balance(&setup.state, &payer), DEFAULT_PAYER_BALANCE);
+        assert!(membership(&setup.state, &id_commitment).is_none());
+    }
+
+    /// The membership init guard is the ONLY duplicate check: the register
+    /// handler does not dedupe. The refused registration takes no index and
+    /// emits nothing.
     #[test]
     fn test_register_same_commitment_twice_fails() {
         let mut setup = setup_or_skip();
@@ -1314,16 +1212,19 @@ mod tests {
         register(&mut setup, id_commitment, 300);
 
         let payer_before = native_balance(&setup.state, &setup.payer_id);
-        let tree_before = tree_state(&setup.state);
+        let events_before = setup.events.len();
         let tx = register_tx(&setup, register_msg(&setup, id_commitment, 300));
         assert_exit(
             setup.apply(&tx),
             EXIT_MEMBERSHIP_EXISTS,
             "a second registration of the same id_commitment",
         );
-        assert_eq!(tree_state(&setup.state), tree_before, "no second leaf");
+        assert_eq!(setup.events.len(), events_before, "no event");
         assert_eq!(native_balance(&setup.state, &setup.payer_id), payer_before);
-        assert_eq!(config(&setup.state).total_registrations, 1);
+        let config = config(&setup.state);
+        assert_eq!(config.total_registrations, 1);
+        assert_eq!(config.next_index, 1, "no index taken");
+        assert_eq!(leaf_index_of(&setup.state, &id_commitment), Some(0));
     }
 
     /// A registration that fails for any reason leaves no trace.
@@ -1334,8 +1235,8 @@ mod tests {
         what: &str,
     ) {
         let payer_before = native_balance(&setup.state, &setup.payer_id);
-        let tree_before = tree_state(&setup.state);
         let config_before = config_bytes(&setup.state);
+        let events_before = setup.events.len();
 
         let result = setup.apply(tx);
         assert!(
@@ -1348,11 +1249,6 @@ mod tests {
             "{what}: no membership"
         );
         assert_eq!(
-            tree_state(&setup.state),
-            tree_before,
-            "{what}: tree untouched"
-        );
-        assert_eq!(
             config_bytes(&setup.state),
             config_before,
             "{what}: config untouched"
@@ -1362,13 +1258,78 @@ mod tests {
             payer_before,
             "{what}: payer not charged"
         );
+        assert_eq!(setup.events.len(), events_before, "{what}: no event");
+    }
+
+    /// A transaction the chain includes but whose action reverts — a
+    /// duplicate, a registration over the rate-limit capacity, one past the
+    /// last leaf index — is charged and emits nothing: LEZ drops the events
+    /// of a transaction that fails, and the config's `next_index` stays.
+    #[test]
+    fn a_reverted_registration_emits_nothing_and_keeps_the_next_index() {
+        let mut setup = setup_with(
+            400,
+            DEFAULT_ACTIVE_DURATION_SEC,
+            DEFAULT_GRACE_PERIOD_DURATION_SEC,
+        )
+        .expect("setup");
+        let idc = valid_field_element(0x42);
+        let tx = register_tx(&setup, register_msg(&setup, idc, 300));
+        let (revert, events) = setup.include(&tx);
+        assert_eq!(revert, None);
+        assert_eq!(events.len(), 1, "the first registration emits");
+
+        let full = {
+            let mut config = config(&setup.state);
+            config.next_index = LEAF_CAPACITY;
+            config
+        };
+        // Checked in this order by the guest: capacity, leaf index, then the
+        // membership's init guard; each case passes the checks before its own.
+        let cases = [
+            ("a duplicate", EXIT_MEMBERSHIP_EXISTS, None, idc, 100),
+            (
+                "over the rate-limit capacity",
+                EXIT_RATE_LIMIT_FULL,
+                None,
+                valid_field_element(0x43),
+                200,
+            ),
+            (
+                "past the last leaf index",
+                EXIT_TREE_FULL,
+                Some(full),
+                valid_field_element(0x44),
+                100,
+            ),
+        ];
+        for (what, code, config_override, idc, rate) in cases {
+            if let Some(config) = &config_override {
+                set_config(&mut setup.state, config);
+            }
+            let config_before = config(&setup.state);
+            let tx = register_tx(&setup, register_msg(&setup, idc, rate));
+            let (revert, events) = setup.include(&tx);
+            let revert = revert.unwrap_or_else(|| panic!("{what}: the action must revert"));
+            assert!(
+                revert.contains(&format!("non-zero code {code} ")),
+                "{what}: reverted with {revert:?}, expected exit {code}"
+            );
+            assert!(events.is_empty(), "{what}: emitted {events:?}");
+            assert_eq!(
+                config(&setup.state),
+                config_before,
+                "{what}: the config, next_index included, is untouched"
+            );
+        }
+        assert_eq!(setup.events.len(), 1, "only the first registration emitted");
     }
 
     /// Two registrations built from the SAME pre-state — as two clients
     /// reading the chain at the same height would build them — both land when
-    /// a block applies them back to back. Nothing in either names an index, so
-    /// neither can go stale because of the other: the tree gives the first
-    /// index 0 and the second index 1.
+    /// a block applies them back to back. Neither names an index, so neither
+    /// can go stale because of the other: the config gives the first index 0
+    /// and the second index 1.
     #[test]
     fn same_block_registrations_compose() {
         let mut setup = setup_or_skip();
@@ -1383,57 +1344,96 @@ mod tests {
                 payer: *payer_b.value()
             }
         );
-        let tx_b = register_tx_to(&setup.state, &key_b, &setup.treasury_id, MERKLE_ID, msg_b);
+        let tx_b = register_tx_to(&setup.state, &key_b, &setup.treasury_id, msg_b);
 
         setup.apply(&tx_a).expect("first registration of the block");
         setup
             .apply(&tx_b)
             .expect("second registration, built from the same state");
 
-        let tree = tree_state(&setup.state);
-        assert_eq!(tree_header(&setup.state).next_index, 2);
+        assert_eq!(leaf_index_of(&setup.state, &idc_a), Some(0));
+        assert_eq!(leaf_index_of(&setup.state, &idc_b), Some(1));
+        let set = reader(&setup);
         assert_eq!(
-            node_hash(&tree, TREE_DEPTH, 0),
-            registration_leaf(&idc_a, 100)
+            set.root(),
+            dense_root(&[
+                rate_commitment_fr(&idc_a, 100),
+                rate_commitment_fr(&idc_b, 200)
+            ])
         );
-        assert_eq!(
-            node_hash(&tree, TREE_DEPTH, 1),
-            registration_leaf(&idc_b, 200)
-        );
-        assert_eq!(
-            find_leaf_index(&tree, &registration_leaf(&idc_a, 100)),
-            Some(0)
-        );
-        assert_eq!(
-            find_leaf_index(&tree, &registration_leaf(&idc_b, 200)),
-            Some(1)
-        );
-        assert_eq!(membership(&setup.state, &idc_a).unwrap().rate_limit, 100);
-        assert_eq!(membership(&setup.state, &idc_b).unwrap().rate_limit, 200);
         let config = config(&setup.state);
+        assert_eq!(config.next_index, 2);
         assert_eq!(config.total_registrations, 2);
         assert_eq!(config.current_total_rate_limit, 300);
     }
 
-    /// The tree lives under the program the config stores; a transaction
-    /// declaring another copy of the merkle program has not declared the
-    /// actor the config messages.
+    /// One program, two registries: each config numbers its own leaves from
+    /// 0, every event names its `tree_id`, and a reader of one registry never
+    /// sees the other's members.
     #[test]
-    fn register_declaring_a_rogue_merkle_program_is_refused() {
+    fn registries_sharing_a_program_keep_separate_indices() {
         let mut setup = setup_or_skip();
-        let idc = valid_field_element(0x42);
-        let tx = register_tx_to(
-            &setup.state,
-            &setup.payer_key,
-            &setup.treasury_id,
-            ROGUE_MERKLE_ID,
-            register_msg(&setup, idc, 300),
+        let (owner_key, owner_id) = owner();
+        let other_label = label_seed("mix");
+        let other_tree = owner_tree_id(owner_id.value(), &other_label);
+        let init = with_field!(
+            initialize_msg(
+                &setup.treasury_id,
+                DEFAULT_MAX_TOTAL_RATE_LIMIT,
+                DEFAULT_ACTIVE_DURATION_SEC,
+                DEFAULT_GRACE_PERIOD_DURATION_SEC,
+                (DEFAULT_MIN_RATE_LIMIT, DEFAULT_MAX_RATE_LIMIT),
+            ),
+            Initialize {
+                tree_label: other_label
+            }
         );
-        assert_register_refused(&mut setup, &tx, &idc, "an unconfigured merkle program");
-        assert!(
-            actor_state(&setup.state, tree_actor(&TREE_ID, ROGUE_MERKLE_ID)).is_empty(),
-            "the rogue program must not have written the tree account"
+        let tx = signed_init_tx(&setup.state, &owner_key, &other_tree, init);
+        setup.apply(&tx).expect("a second registry");
+
+        let (idc_a, idc_b, idc_c) = (
+            valid_field_element(0x0A),
+            valid_field_element(0x0B),
+            valid_field_element(0x0C),
         );
+        register(&mut setup, idc_a, 100);
+        for (idc, rate) in [(idc_b, 200), (idc_c, 300)] {
+            let msg = with_field!(
+                register_msg(&setup, idc, rate),
+                Register {
+                    tree_id: other_tree
+                }
+            );
+            let tx = register_tx(&setup, msg);
+            let events = setup.apply(&tx).expect("register in the second registry");
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].tree_id(), other_tree);
+        }
+        register(&mut setup, valid_field_element(0x0D), 100);
+
+        assert_eq!(config(&setup.state).next_index, 2);
+        assert_eq!(config_of(&setup.state, &other_tree).next_index, 2);
+        assert_eq!(
+            membership_of(&setup.state, &other_tree, &idc_b).map(|m| m.leaf_index),
+            Some(0),
+            "the second registry counts its own leaves from 0"
+        );
+        assert_eq!(
+            membership_of(&setup.state, &other_tree, &idc_c).map(|m| m.leaf_index),
+            Some(1)
+        );
+
+        let ours = reader(&setup);
+        assert_eq!(ours.next_index(), 2);
+        assert_eq!(ours.leaf_index_of(&idc_a), Some(0));
+        assert_eq!(ours.leaf_index_of(&idc_b), None);
+        let theirs =
+            MembershipSet::from_events(CIRCUIT_DEPTH, for_registry(&other_tree, &setup.events))
+                .expect("applies");
+        assert_eq!(theirs.leaf_index_of(&idc_b), Some(0));
+        assert_eq!(theirs.leaf_index_of(&idc_c), Some(1));
+        assert_eq!(theirs.leaf_index_of(&idc_a), None);
+        assert_ne!(ours.root(), theirs.root());
     }
 
     // ── chain time ──────────────────────────────────────────────────────
@@ -1515,24 +1515,23 @@ mod tests {
         setup: &mut TestSetup,
         secret: [u8; 32],
         idc: [u8; 32],
-    ) -> Result<(), nssa::error::LeeError> {
-        let tx = slash_tx(&setup.state, slash_msg(&setup.state, secret, idc));
+    ) -> Result<Vec<RlnEvent>, LeeError> {
+        let tx = slash_tx(&setup.state, slash_msg(secret, idc));
         setup.apply(&tx)
     }
 
     #[test]
-    fn test_slash_succeeds() {
+    fn test_slash_clears_the_membership_and_emits_slashed() {
         let mut setup = setup_or_skip();
         let (secret, idc) = registered_slashable(&mut setup, 0x42);
-        let result = slash(&mut setup, secret, idc);
-        assert!(result.is_ok(), "Slash should succeed: {result:?}");
-    }
-
-    #[test]
-    fn test_slash_zeros_membership_pda() {
-        let mut setup = setup_or_skip();
-        let (secret, idc) = registered_slashable(&mut setup, 0x42);
-        slash(&mut setup, secret, idc).expect("slash");
+        let events = slash(&mut setup, secret, idc).expect("slash");
+        assert_eq!(
+            events,
+            vec![RlnEvent::Slashed(Slashed {
+                tree_id: TREE_ID,
+                id_commitment: idc,
+            })]
+        );
         assert!(
             actor_state(&setup.state, membership_actor(&TREE_ID, &idc)).is_empty(),
             "the membership state is cleared"
@@ -1549,26 +1548,28 @@ mod tests {
     }
 
     #[test]
-    fn test_slash_updates_merkle_root() {
+    fn test_slash_removes_the_leaf_for_a_reader() {
         let mut setup = setup_or_skip();
-        let empty_root = tree_header(&setup.state).root;
+        let empty_root = reader(&setup).root();
         let (secret, idc) = registered_slashable(&mut setup, 0x42);
-        assert_ne!(tree_header(&setup.state).root, empty_root);
+        assert_ne!(reader(&setup).root(), empty_root);
         slash(&mut setup, secret, idc).expect("slash");
+        let set = reader(&setup);
         assert_eq!(
-            tree_header(&setup.state).root,
+            set.root(),
             empty_root,
             "removing the only leaf returns the empty root"
         );
+        assert!(set.member(&idc).unwrap().ended);
     }
 
     #[test]
-    fn test_slash_does_not_change_next_index() {
+    fn test_slash_keeps_the_next_index() {
         let mut setup = setup_or_skip();
         let (secret, idc) = registered_slashable(&mut setup, 0x42);
         slash(&mut setup, secret, idc).expect("slash");
         assert_eq!(
-            tree_header(&setup.state).next_index,
+            config(&setup.state).next_index,
             1,
             "indices are never reused"
         );
@@ -1579,8 +1580,10 @@ mod tests {
         let mut setup = setup_or_skip();
         let (_, idc) = registered_slashable(&mut setup, 0x42);
         let (wrong_secret, _) = slashable_identity(0x99);
+        let events_before = setup.events.len();
         assert!(slash(&mut setup, wrong_secret, idc).is_err());
         assert!(membership(&setup.state, &idc).is_some());
+        assert_eq!(setup.events.len(), events_before, "no event");
     }
 
     #[test]
@@ -1588,38 +1591,11 @@ mod tests {
         let mut setup = setup_or_skip();
         let (secret, idc) = registered_slashable(&mut setup, 0x42);
         slash(&mut setup, secret, idc).expect("first slash");
-        // The index as a slasher would guess it (the membership is gone).
-        let msg = Message::Slash {
-            tree_id: TREE_ID,
-            id_commitment: idc,
-            identity_secret: secret,
-            leaf_index: 0,
-        };
-        let tx = slash_tx(&setup.state, msg);
-        assert!(setup.apply(&tx).is_err(), "double slash must fail");
-    }
-
-    /// The leaf a slash removes is the membership's, not the caller's pick:
-    /// naming another member's leaf index must not evict that member. The
-    /// index is a hint the merkle program checks by content.
-    #[test]
-    fn slash_rejects_another_members_leaf_index() {
-        let mut setup = setup_or_skip();
-        register(&mut setup, valid_field_element(0x01), 100);
-        let (secret, idc) = registered_slashable(&mut setup, 0x42);
-        let tree_before = tree_state(&setup.state);
-        let msg = with_field!(
-            slash_msg(&setup.state, secret, idc),
-            Slash { leaf_index: 0 }
+        assert!(
+            slash(&mut setup, secret, idc).is_err(),
+            "double slash must fail"
         );
-        let tx = slash_tx(&setup.state, msg);
-        assert_exit(
-            setup.apply(&tx),
-            EXIT_LEAF_MISMATCH,
-            "another member's leaf",
-        );
-        assert_eq!(tree_state(&setup.state), tree_before, "tree untouched");
-        assert!(membership(&setup.state, &idc).is_some(), "membership kept");
+        assert_eq!(setup.events.len(), 2, "one Registered, one Slashed");
     }
 
     /// Slashing clears the membership state, so the init guard no longer
@@ -1631,115 +1607,56 @@ mod tests {
         slash(&mut setup, secret, idc).expect("slash");
 
         register(&mut setup, idc, 300);
-        assert!(membership(&setup.state, &idc).is_some(), "re-registered");
         assert_eq!(
             leaf_index_of(&setup.state, &idc),
             Some(1),
             "the old leaf index is never reused"
         );
-        assert_eq!(
-            node_hash(&tree_state(&setup.state), TREE_DEPTH, 0),
-            [0; 32],
-            "the old leaf stays zeroed"
-        );
-        assert_eq!(tree_header(&setup.state).next_index, 2);
+        assert_eq!(config(&setup.state).next_index, 2);
         assert_eq!(config(&setup.state).total_registrations, 1);
+        let set = reader(&setup);
+        assert_eq!(set.leaf_index_of(&idc), Some(1));
+        assert_eq!(
+            set.root(),
+            dense_root(&[Fr::from(0u64), rate_commitment_fr(&idc, 300)]),
+            "the old leaf stays empty"
+        );
     }
 
-    /// Slash and erase name a leaf index the caller found by scanning; the
-    /// merkle program removes it only if it holds `H(id_commitment,
-    /// rate_limit)` with the membership's own rate limit. Any other index
-    /// fails the whole transaction and changes nothing.
+    /// A slash or an erase uncounts the member and never rewinds
+    /// `next_index`: every later registration takes a fresh leaf, whoever
+    /// registers.
     #[test]
-    fn remove_refuses_a_wrong_index() {
+    fn leaf_indices_are_never_reused_after_a_slash_or_erase() {
         let mut setup = setup_or_skip();
-        let (_, idc_a) = slashable_identity(0x41);
-        let (secret_b, idc_b) = slashable_identity(0x42);
+        let (secret_a, idc_a) = slashable_identity(0x41);
+        let idc_b = valid_field_element(0x0B);
         register(&mut setup, idc_a, 100);
-        register(&mut setup, idc_b, 300);
-        assert_eq!(leaf_index_of(&setup.state, &idc_a), Some(0));
-        assert_eq!(leaf_index_of(&setup.state, &idc_b), Some(1));
-        let leaf_a = registration_leaf(&idc_a, 100);
-
-        // Erase becomes legal once both have expired; slash is always legal.
+        register(&mut setup, idc_b, 100);
+        slash(&mut setup, secret_a, idc_a).expect("slash A");
         setup.now_ms = GENESIS_TIMESTAMP_MS + ACTIVE_MS + GRACE_MS + 1;
-
-        let tree_before = tree_state(&setup.state);
-        let config_before = config_bytes(&setup.state);
-        let membership_a_before = actor_state(&setup.state, membership_actor(&TREE_ID, &idc_a));
-        let membership_b_before = actor_state(&setup.state, membership_actor(&TREE_ID, &idc_b));
-
-        let slash_b = slash_msg(&setup.state, secret_b, idc_b);
-        let erase_b = erase_msg(&setup, idc_b);
-        let bad: Vec<(&str, PublicTransaction)> = vec![
-            (
-                "slash at A's index",
-                slash_tx(
-                    &setup.state,
-                    with_field!(slash_b.clone(), Slash { leaf_index: 0 }),
-                ),
-            ),
-            (
-                "slash past next_index",
-                slash_tx(
-                    &setup.state,
-                    with_field!(slash_b.clone(), Slash { leaf_index: 2 }),
-                ),
-            ),
-            (
-                "erase at A's index",
-                erase_tx(&setup.state, with_field!(erase_b, Erase { leaf_index: 0 })),
-            ),
-        ];
-        for (what, tx) in bad {
-            assert_exit(setup.apply(&tx), EXIT_LEAF_MISMATCH, what);
-            assert_eq!(
-                tree_state(&setup.state),
-                tree_before,
-                "{what}: tree untouched"
-            );
-            assert_eq!(
-                config_bytes(&setup.state),
-                config_before,
-                "{what}: config untouched"
-            );
-            assert_eq!(
-                actor_state(&setup.state, membership_actor(&TREE_ID, &idc_a)),
-                membership_a_before,
-                "{what}: A untouched"
-            );
-            assert_eq!(
-                actor_state(&setup.state, membership_actor(&TREE_ID, &idc_b)),
-                membership_b_before,
-                "{what}: B untouched"
-            );
-        }
-
-        // The right index: exactly B's leaf is zeroed.
-        let tx = slash_tx(&setup.state, slash_b);
-        setup.apply(&tx).expect("slash at B's index");
-        let tree_after = tree_state(&setup.state);
-        assert_eq!(
-            node_hash(&tree_after, TREE_DEPTH, 0),
-            leaf_a,
-            "A's leaf kept"
-        );
-        assert_eq!(
-            node_hash(&tree_after, TREE_DEPTH, 1),
-            [0; 32],
-            "B's leaf zeroed"
-        );
-        assert_eq!(tree_header(&setup.state).next_index, 2);
-        assert!(membership(&setup.state, &idc_a).is_some());
-        assert!(membership(&setup.state, &idc_b).is_none());
-        let after = config(&setup.state);
-        assert_eq!(after.total_registrations, 1);
-        assert_eq!(after.current_total_rate_limit, 100);
-
-        // And A, the other way out.
-        erase(&mut setup, idc_a).expect("erase at A's index");
-        assert_eq!(node_hash(&tree_state(&setup.state), TREE_DEPTH, 0), [0; 32]);
+        let tx = erase_tx(&setup.state, erase_msg(&setup, idc_b));
+        setup.apply(&tx).expect("erase B");
         assert_eq!(config(&setup.state).total_registrations, 0);
+        assert_eq!(config(&setup.state).next_index, 2);
+
+        for (n, idc) in [idc_a, idc_b, valid_field_element(0x0C)]
+            .into_iter()
+            .enumerate()
+        {
+            register(&mut setup, idc, 100);
+            assert_eq!(leaf_index_of(&setup.state, &idc), Some(2 + n as u64));
+        }
+        let assigned: Vec<u64> = setup
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                RlnEvent::Registered(r) => Some(r.leaf_index),
+                RlnEvent::Extended(_) | RlnEvent::Slashed(_) | RlnEvent::Erased(_) => None,
+            })
+            .collect();
+        assert_eq!(assigned, vec![0, 1, 2, 3, 4]);
+        reader(&setup);
     }
 
     // ====================================================================
@@ -1756,16 +1673,19 @@ mod tests {
         .expect("setup");
         register(&mut setup, valid_field_element(0x01), 300);
 
-        let tx = register_tx(&setup, register_msg(&setup, valid_field_element(0x02), 300));
-        assert!(
-            setup.apply(&tx).is_err(),
-            "a registration past max_total_rate_limit must fail"
+        let idc = valid_field_element(0x02);
+        let tx = register_tx(&setup, register_msg(&setup, idc, 300));
+        assert_exit(
+            setup.apply(&tx),
+            EXIT_RATE_LIMIT_FULL,
+            "a registration past max_total_rate_limit",
         );
         assert_eq!(config(&setup.state).current_total_rate_limit, 300);
+        assert_eq!(config(&setup.state).next_index, 1);
     }
 
     /// The bounds are the registry's own: a 20..=100 registry on the same
-    /// programs as a 100..=600 one admits 20 and refuses 101.
+    /// program as a 100..=600 one admits 20 and refuses 101.
     #[test]
     fn test_rate_limit_bounds_are_per_registry_config() {
         let Some(mut setup) = setup_with_bounds(20, 100) else {
@@ -1846,7 +1766,6 @@ mod tests {
             &setup.state,
             &setup.payer_key,
             &attacker_treasury,
-            MERKLE_ID,
             register_msg(&setup, idc, 300),
         );
         let result = setup.apply(&tx);
@@ -1869,7 +1788,7 @@ mod tests {
     fn register_fails_when_the_treasury_has_never_existed() {
         let (_, treasury_id) = keypair(1);
         let (payer_key, payer_id) = keypair(2);
-        let mut state = state_with_programs().expect("programs should load");
+        let mut state = state_with_program().expect("the program should load");
         fund_native(&mut state, &payer_id, DEFAULT_PAYER_BALANCE);
         let mut setup = TestSetup {
             state,
@@ -1877,6 +1796,7 @@ mod tests {
             payer_id,
             payer_key,
             now_ms: GENESIS_TIMESTAMP_MS,
+            events: Vec::new(),
         };
         let tx = init_config_tx(
             &setup.state,
@@ -1887,8 +1807,6 @@ mod tests {
             (DEFAULT_MIN_RATE_LIMIT, DEFAULT_MAX_RATE_LIMIT),
         );
         setup.apply(&tx).expect("Initialize");
-        let tx = init_tree_tx(&setup.state, &TREE_ID, MERKLE_ID);
-        setup.apply(&tx).expect("InitializeMerkleTree");
 
         let idc = valid_field_element(0x42);
         let tx = register_tx(&setup, register_msg(&setup, idc, 300));
@@ -1909,7 +1827,6 @@ mod tests {
             &setup.state,
             &other_key,
             &setup.treasury_id,
-            MERKLE_ID,
             register_msg(&setup, idc, 300),
         );
         assert!(
@@ -1958,7 +1875,6 @@ mod tests {
         let idc = valid_field_element(0x42);
         let accounts: Vec<AccountId> = [
             config_actor(&TREE_ID),
-            tree_actor(&TREE_ID, MERKLE_ID),
             Actor::native_balance(setup.payer_id),
             Actor::native_balance(setup.treasury_id),
             membership_actor(&TREE_ID, &idc),
@@ -2016,9 +1932,9 @@ mod tests {
 
     /// A view that went stale because the chain moved (here: the member
     /// registered meanwhile) halts the guest with an exit code, and is
-    /// charged the cycles that ran — the config session's leaf Poseidon plus
-    /// the membership session — not the declared gas. A malformed message
-    /// still panics and pays the full budget.
+    /// charged the cycles that ran — the config session and the membership
+    /// session — not the declared gas. A malformed message still panics and
+    /// pays the full budget.
     #[test]
     fn a_stale_view_is_charged_measured_cycles() {
         let mut setup = setup_or_skip();
@@ -2060,61 +1976,51 @@ mod tests {
         );
     }
 
-    /// A whole register transaction — the config, membership and merkle
-    /// sessions — against the ceiling that rejects it
-    /// (`fee_core::market::MAX_GAS_EXEC`, one gas per cycle). Printed: the
-    /// margin is what says whether a deeper tree fits.
+    /// Each membership transaction — every session it runs, summed — against
+    /// the ceiling that rejects it (`fee_core::market::MAX_GAS_EXEC`, one gas
+    /// per cycle). With no tree to update, the only Poseidon left is a
+    /// slash's hash of the identity secret. Printed for the record.
     #[test]
-    fn register_transaction_fits_the_gas_ceiling() {
-        let setup = setup_or_skip();
-        let tx = register_tx(&setup, register_msg(&setup, valid_field_element(0x42), 100));
-
-        let used = whole_tx_cycles(&setup, &tx);
-        println!(
-            "register transaction: {used} cycles ({:.1}% of MAX_GAS_EXEC), tree depth {TREE_DEPTH}",
-            used as f64 / MAX_GAS_EXEC as f64 * 100.0
-        );
-        assert!(
-            used <= MAX_GAS_EXEC,
-            "register costs {used} cycles against {MAX_GAS_EXEC}"
-        );
-    }
-
-    /// Slash and erase hash the member's leaf (the merkle `Remove` checks it
-    /// by content) on top of a nine-level root update, so they cost about one
-    /// Poseidon more than a register.
-    #[test]
-    fn slash_and_erase_transactions_fit_the_gas_ceiling() {
+    fn membership_transactions_fit_the_gas_ceiling() {
         let mut setup = setup_or_skip();
         let (secret, idc) = slashable_identity(0x42);
+        let register_cost =
+            whole_tx_cycles(&setup, &register_tx(&setup, register_msg(&setup, idc, 100)));
         register(&mut setup, idc, 100);
 
-        let slash = whole_tx_cycles(
+        let slash_cost = whole_tx_cycles(&setup, &slash_tx(&setup.state, slash_msg(secret, idc)));
+        setup.now_ms = GENESIS_TIMESTAMP_MS + ACTIVE_MS + 1;
+        let extend_cost = whole_tx_cycles(
             &setup,
-            &slash_tx(&setup.state, slash_msg(&setup.state, secret, idc)),
+            &extend_tx(
+                &setup,
+                &setup.payer_key,
+                extend_msg(&setup, &setup.payer_id, idc),
+            ),
         );
         setup.now_ms = GENESIS_TIMESTAMP_MS + ACTIVE_MS + GRACE_MS + 1;
-        let erase = whole_tx_cycles(&setup, &erase_tx(&setup.state, erase_msg(&setup, idc)));
-        for (what, used) in [("slash", slash), ("erase", erase)] {
+        let erase_cost = whole_tx_cycles(&setup, &erase_tx(&setup.state, erase_msg(&setup, idc)));
+        for (what, used) in [
+            ("register", register_cost),
+            ("slash", slash_cost),
+            ("extend", extend_cost),
+            ("erase", erase_cost),
+        ] {
             println!(
                 "{what} transaction: {used} cycles ({:.1}% of MAX_GAS_EXEC)",
                 used as f64 / MAX_GAS_EXEC as f64 * 100.0
             );
             assert!(used <= MAX_GAS_EXEC, "{what} costs {used} cycles");
         }
+        assert!(
+            register_cost < slash_cost,
+            "a register hashes nothing; a slash hashes the identity secret"
+        );
     }
 
     // ====================================================================
-    // RLN proofs against on-chain state
+    // RLN proofs against the reader's tree
     // ====================================================================
-
-    fn rate_commitment(id_commitment: &[u8; 32], rate_limit: u64) -> [u8; 32] {
-        let id_fr = bytes_le_to_fr(id_commitment).expect("valid id_commitment");
-        fr_to_bytes_le(&Hasher::<PoseidonHash>::hash_pair(
-            id_fr,
-            Fr::from(rate_limit),
-        ))
-    }
 
     fn recompute_root(proof: &MerkleProof) -> [u8; 32] {
         let mut current = bytes_le_to_fr(&proof.leaf).expect("valid leaf");
@@ -2129,20 +2035,6 @@ mod tests {
         fr_to_bytes_le(&current)
     }
 
-    /// The proof lifted from the tree's depth to the circuit's, and its root.
-    fn circuit_proof(proof: &MerkleProof) -> (RLNMerkleProof, Fr) {
-        let mut path: Vec<Fr> = proof
-            .path_elements
-            .iter()
-            .map(|b| bytes_le_to_fr(b).expect("valid path element"))
-            .collect();
-        let mut indices = proof.path_indices.clone();
-        crate::proof_circuit::pad_path(&mut path, &mut indices);
-        let root =
-            crate::proof_circuit::fold_root(bytes_le_to_fr(&proof.root).expect("valid root"));
-        (RLNMerkleProof::new(path, indices), root)
-    }
-
     fn external_nullifier(epoch: &[u8]) -> Fr {
         Hasher::<PoseidonHash>::hash_pair(
             hash_to_field_le(epoch),
@@ -2151,29 +2043,31 @@ mod tests {
     }
 
     #[test]
-    fn test_merkle_proof_extraction_from_state() {
+    fn test_merkle_proof_from_the_reader() {
         let mut setup = setup_or_skip();
         let idc = valid_field_element(0x42);
         register(&mut setup, idc, 300);
 
-        let proof = merkle_proof(&tree_state(&setup.state), 0);
-        assert_eq!(proof.path_elements.len(), TREE_DEPTH);
-        assert_eq!(proof.path_indices.len(), TREE_DEPTH);
-        assert_eq!(proof.leaf, rate_commitment(&idc, 300));
+        let proof = reader(&setup).proof(0);
+        assert_eq!(proof.path_elements.len(), CIRCUIT_DEPTH);
+        assert_eq!(proof.path_indices.len(), CIRCUIT_DEPTH);
+        assert_eq!(proof.leaf, registration_leaf(&idc, 300));
         assert_eq!(
             recompute_root(&proof),
             proof.root,
-            "the proof reproduces the on-chain root"
+            "the proof reproduces the reader's root"
         );
+        assert_eq!(proof.root, dense_root(&[rate_commitment_fr(&idc, 300)]));
     }
 
-    fn prove_and_verify(setup: &TestSetup, keys: &IdentityKeys, leaf_index: u64, rate_limit: u64) {
-        let proof = merkle_proof(&tree_state(&setup.state), leaf_index);
-        assert_eq!(
-            proof.leaf,
-            rate_commitment(&fr_to_bytes_le(&keys.id_commitment()), rate_limit)
-        );
-        let (merkle_proof, root) = circuit_proof(&proof);
+    fn prove_and_verify(setup: &TestSetup, keys: &IdentityKeys, rate_limit: u64) {
+        let set = reader(setup);
+        let idc = fr_to_bytes_le(&keys.id_commitment());
+        let leaf_index = set.leaf_index_of(&idc).expect("registered");
+        assert_eq!(Some(leaf_index), leaf_index_of(&setup.state, &idc));
+        let proof = set.proof(leaf_index);
+        assert_eq!(proof.leaf, registration_leaf(&idc, rate_limit));
+        let (merkle_proof, root) = proof_to_circuit(&proof);
         let x = hash_to_field_le(b"Hello, RLN!");
         let witness = RLNWitnessInput::new_single()
             .identity_secret(keys.identity_secret())
@@ -2186,11 +2080,11 @@ mod tests {
             .expect("witness");
         let rln = crate::proof_circuit::engine();
         let (rln_proof, values) = rln.generate_proof(&witness).expect("proof");
-        assert_eq!(values.root(), root, "proof root is the on-chain root");
+        assert_eq!(values.root(), root, "proof root is the reader's root");
         assert!(
             rln.verify_with_roots(&rln_proof, &values, &x, &[root])
                 .expect("verify"),
-            "RLN proof must verify against the on-chain root"
+            "RLN proof must verify against the reader's root"
         );
     }
 
@@ -2199,7 +2093,7 @@ mod tests {
         let mut setup = setup_or_skip();
         let keys = IdentityKeys::generate_seeded::<PoseidonHash, ChaCha20Rng>(&[0x42; 32]);
         register(&mut setup, fr_to_bytes_le(&keys.id_commitment()), 300);
-        prove_and_verify(&setup, &keys, 0, 300);
+        prove_and_verify(&setup, &keys, 300);
     }
 
     #[test]
@@ -2211,21 +2105,21 @@ mod tests {
         for k in &keys {
             register(&mut setup, fr_to_bytes_le(&k.id_commitment()), 100);
         }
-        prove_and_verify(&setup, &keys[1], 1, 100);
+        prove_and_verify(&setup, &keys[1], 100);
     }
 
     #[test]
     fn test_rln_proof_invalid_after_slash() {
         let mut setup = setup_or_skip();
-        let empty_root = tree_header(&setup.state).root;
+        let empty_root = reader(&setup).root();
         let (secret, idc) = registered_slashable(&mut setup, 0x42);
-        let root_registered = tree_header(&setup.state).root;
+        let root_registered = reader(&setup).root();
 
         slash(&mut setup, secret, idc).expect("slash");
 
-        let proof = merkle_proof(&tree_state(&setup.state), 0);
+        let proof = reader(&setup).proof(0);
         assert_ne!(proof.root, root_registered, "the root moved");
-        assert_ne!(proof.leaf, rate_commitment(&idc, 300), "the leaf is gone");
+        assert_ne!(proof.leaf, registration_leaf(&idc, 300), "the leaf is gone");
         assert_eq!(proof.root, empty_root, "back to the empty root");
     }
 
@@ -2235,7 +2129,7 @@ mod tests {
         let keys = IdentityKeys::generate_seeded::<PoseidonHash, ChaCha20Rng>(&[0x99; 32]);
         register(&mut setup, fr_to_bytes_le(&keys.id_commitment()), 300);
 
-        let (merkle_proof, root) = circuit_proof(&merkle_proof(&tree_state(&setup.state), 0));
+        let (merkle_proof, root) = proof_to_circuit(&reader(&setup).proof(0));
         let rln = crate::proof_circuit::engine();
         let prove = |msg: &[u8]| {
             let x = hash_to_field_le(msg);
@@ -2262,19 +2156,111 @@ mod tests {
         );
     }
 
+    /// The whole lifecycle through the chain, then through a reader: the
+    /// changes it derives from the emitted events and the root it ends at
+    /// match a tree built independently from what should be in it.
+    #[test]
+    fn a_reader_derives_the_lifecycle_from_the_chains_events() {
+        let mut setup = setup_or_skip();
+        let (secret_a, idc_a) = slashable_identity(0x41);
+        let idc_b = valid_field_element(0x0B);
+        let idc_c = valid_field_element(0x0C);
+        register(&mut setup, idc_a, 100);
+        register(&mut setup, idc_b, 200);
+        slash(&mut setup, secret_a, idc_a).expect("slash A");
+
+        // B renews in its grace period; C registers later.
+        setup.now_ms = GENESIS_TIMESTAMP_MS + ACTIVE_MS + 1;
+        let tx = extend_tx(
+            &setup,
+            &setup.payer_key,
+            extend_msg(&setup, &setup.payer_id, idc_b),
+        );
+        setup.apply(&tx).expect("extend B");
+        register(&mut setup, idc_c, 300);
+
+        let mut set = MembershipSet::new(CIRCUIT_DEPTH);
+        let changes: Vec<Option<Change>> = setup
+            .events
+            .iter()
+            .map(|e| set.apply(e).expect("applies"))
+            .collect();
+        assert_eq!(
+            changes,
+            vec![
+                Some(Change::Insert {
+                    leaf_index: 0,
+                    rate_commitment: registration_leaf(&idc_a, 100)
+                }),
+                Some(Change::Insert {
+                    leaf_index: 1,
+                    rate_commitment: registration_leaf(&idc_b, 200)
+                }),
+                Some(Change::Remove { leaf_index: 0 }),
+                None,
+                Some(Change::Insert {
+                    leaf_index: 2,
+                    rate_commitment: registration_leaf(&idc_c, 300)
+                }),
+            ]
+        );
+        assert_eq!(
+            set.root(),
+            dense_root(&[
+                Fr::from(0u64),
+                rate_commitment_fr(&idc_b, 200),
+                rate_commitment_fr(&idc_c, 300)
+            ])
+        );
+        for idc in [idc_b, idc_c] {
+            let on_chain = membership(&setup.state, &idc).unwrap();
+            let read = set.member(&idc).unwrap();
+            assert_eq!(read.expiry_timestamp_ms, on_chain.expiry_timestamp_ms());
+            assert_eq!(read.leaf_index, on_chain.leaf_index);
+        }
+
+        // C's original expiry passes; B's extended one has not.
+        let c_expiry = membership(&setup.state, &idc_c)
+            .unwrap()
+            .expiry_timestamp_ms();
+        let b_expiry = membership(&setup.state, &idc_b)
+            .unwrap()
+            .expiry_timestamp_ms();
+        assert!(c_expiry < b_expiry);
+        assert_eq!(set.expire(c_expiry), vec![Change::Remove { leaf_index: 2 }]);
+        assert_eq!(
+            set.root(),
+            dense_root(&[Fr::from(0u64), rate_commitment_fr(&idc_b, 200)])
+        );
+
+        // Erasing C on chain changes nothing more for the reader.
+        setup.now_ms = c_expiry + 1;
+        let tx = erase_tx(&setup.state, erase_msg(&setup, idc_c));
+        let events = setup.apply(&tx).expect("erase C");
+        assert_eq!(
+            events,
+            vec![RlnEvent::Erased(Erased {
+                tree_id: TREE_ID,
+                id_commitment: idc_c,
+            })]
+        );
+        assert_eq!(set.apply(&events[0]).unwrap(), None);
+        assert!(set.member(&idc_c).unwrap().ended);
+    }
+
     // ====================================================================
     // Expiration
     // ====================================================================
 
     const EXP_RATE_LIMIT: u64 = 300;
 
-    fn extend(setup: &mut TestSetup, idc: [u8; 32]) -> Result<(), nssa::error::LeeError> {
+    fn extend(setup: &mut TestSetup, idc: [u8; 32]) -> Result<Vec<RlnEvent>, LeeError> {
         let msg = extend_msg(setup, &setup.payer_id, idc);
         let tx = extend_tx(setup, &setup.payer_key, msg);
         setup.apply(&tx)
     }
 
-    fn erase(setup: &mut TestSetup, idc: [u8; 32]) -> Result<(), nssa::error::LeeError> {
+    fn erase(setup: &mut TestSetup, idc: [u8; 32]) -> Result<Vec<RlnEvent>, LeeError> {
         let tx = erase_tx(&setup.state, erase_msg(setup, idc));
         setup.apply(&tx)
     }
@@ -2350,17 +2336,29 @@ mod tests {
     }
 
     #[test]
-    fn test_extend_succeeds_in_grace_period() {
+    fn test_extend_succeeds_in_grace_period_and_emits_the_new_expiry() {
         let (mut setup, idc) = registered_at_genesis(0xA2);
         let grace_start = GENESIS_TIMESTAMP_MS + ACTIVE_MS;
         setup.now_ms = grace_start + GRACE_MS / 2;
-        extend(&mut setup, idc).expect("extend during grace");
+        let events = extend(&mut setup, idc).expect("extend during grace");
+        let m = membership(&setup.state, &idc).unwrap();
         assert_eq!(
-            membership(&setup.state, &idc)
-                .unwrap()
-                .grace_period_start_timestamp_ms,
+            m.grace_period_start_timestamp_ms,
             grace_start + GRACE_MS + ACTIVE_MS
         );
+        assert_eq!(
+            events,
+            vec![RlnEvent::Extended(Extended {
+                tree_id: TREE_ID,
+                id_commitment: idc,
+                expiry_timestamp_ms: grace_start + GRACE_MS + ACTIVE_MS + GRACE_MS,
+            })]
+        );
+        assert_eq!(
+            reader(&setup).member(&idc).unwrap().expiry_timestamp_ms,
+            m.expiry_timestamp_ms()
+        );
+        assert_eq!(m.leaf_index, 0, "a renewal keeps the leaf");
     }
 
     #[test]
@@ -2368,6 +2366,7 @@ mod tests {
         let (mut setup, idc) = registered_at_genesis(0xA3);
         setup.now_ms = GENESIS_TIMESTAMP_MS + 10;
         assert!(extend(&mut setup, idc).is_err());
+        assert_eq!(setup.events.len(), 1, "only the registration emitted");
     }
 
     #[test]
@@ -2491,11 +2490,22 @@ mod tests {
     }
 
     #[test]
-    fn test_erase_succeeds_when_expired() {
+    fn test_erase_succeeds_when_expired_and_emits_erased() {
         let (mut setup, idc) = registered_at_genesis(0xA6);
         setup.now_ms = GENESIS_TIMESTAMP_MS + ACTIVE_MS + GRACE_MS + 1;
-        erase(&mut setup, idc).expect("erase of an expired membership");
+        let events = erase(&mut setup, idc).expect("erase of an expired membership");
         assert!(membership(&setup.state, &idc).is_none());
+        assert_eq!(
+            events,
+            vec![RlnEvent::Erased(Erased {
+                tree_id: TREE_ID,
+                id_commitment: idc,
+            })]
+        );
+        // A reader that never expired the leaf removes it on the event.
+        let set = reader(&setup);
+        assert!(!set.member(&idc).unwrap().live);
+        assert_eq!(set.root(), dense_root(&[]));
     }
 
     #[test]
@@ -2522,31 +2532,11 @@ mod tests {
         setup.now_ms = GENESIS_TIMESTAMP_MS + ACTIVE_MS + GRACE_MS + 1;
         erase(&mut setup, idc).expect("erase");
         assert_eq!(config(&setup.state).current_total_rate_limit, 0);
+        assert_eq!(config(&setup.state).next_index, 1);
     }
 
-    /// Erase removes the leaf the MEMBERSHIP records: pointing it at another
-    /// member's leaf must not evict that member.
-    #[test]
-    fn erase_rejects_another_members_leaf_index() {
-        let mut setup = setup_or_skip();
-        register(&mut setup, valid_field_element(0x01), 100);
-        let idc = valid_field_element(0xAB);
-        register(&mut setup, idc, EXP_RATE_LIMIT);
-        setup.now_ms = GENESIS_TIMESTAMP_MS + ACTIVE_MS + GRACE_MS + 1;
-
-        let tree_before = tree_state(&setup.state);
-        let msg = with_field!(erase_msg(&setup, idc), Erase { leaf_index: 0 });
-        let tx = erase_tx(&setup.state, msg);
-        assert_exit(
-            setup.apply(&tx),
-            EXIT_LEAF_MISMATCH,
-            "another member's leaf",
-        );
-        assert_eq!(tree_state(&setup.state), tree_before, "tree untouched");
-        assert!(membership(&setup.state, &idc).is_some(), "membership kept");
-    }
-
-    /// Erase clears the membership state, so the commitment can register again.
+    /// Erase clears the membership state, so the commitment can register
+    /// again, at a new leaf.
     #[test]
     fn an_erased_commitment_can_register_again() {
         let (mut setup, idc) = registered_at_genesis(0xAC);
@@ -2560,5 +2550,6 @@ mod tests {
             config(&setup.state).current_total_rate_limit,
             EXP_RATE_LIMIT
         );
+        assert_eq!(reader(&setup).leaf_index_of(&idc), Some(1));
     }
 }

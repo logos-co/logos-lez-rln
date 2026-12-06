@@ -1,22 +1,22 @@
 #!/usr/bin/env bash
-# Verify a deployment descriptor is self-consistent and matches recorded program ids.
+# Verify a deployment descriptor is self-consistent and matches the recorded program id.
 # FEATURE: deployment-profile tooling — the descriptor consistency guard.
 #
 #   bash verify.sh <deployment_dir>
 #
-# Program ids are deployment state (the header accounts run_setup deployed), so
-# they cannot be re-derived from the guest binaries. This script:
+# The program id is deployment state (the header account run_setup deployed),
+# so it cannot be re-derived from the guest binary. This script:
 #   1. re-derives config_account from the descriptor's registration_program_id
 #      and tree_id via derive_accounts (the real PDA math) and asserts it equals
 #      the descriptor's cache;
 #   2. when the tree's record (~/.logos-lez-rln/programs_<tree>.json) exists,
-#      asserts it names the descriptor's program ids, so a descriptor and the
-#      ids every tool reads back cannot silently diverge;
+#      asserts it names the descriptor's program id, so a descriptor and the
+#      id every tool reads back cannot silently diverge;
 #   3. when the descriptor names the registry's owner and label, asserts the
 #      tree id is the one the registration program makes of them;
 #   4. runs stage.sh's wallet binding — unless the descriptor is a plan
 #      (`"planned": true`, from plan.sh), which has no wallet yet.
-# The image ids the program headers carry are checked by run_setup at deploy
+# The image id the program header carries is checked by run_setup at deploy
 # time, not here.
 set -euo pipefail
 
@@ -31,12 +31,12 @@ export DYLD_FRAMEWORK_PATH="${DYLD_FRAMEWORK_PATH:-/Library/Developer/CommandLin
   build: (cd $REPO/lez-rln && PYO3_PYTHON=\$(command -v python3) cargo build --release --bin derive_accounts)" >&2; exit 1; }
 
 f(){ jq -re ".$1" "$DEP_DIR/deployment.json"; }
-TREE=$(f tree_id); WANT_REG=$(f registration_program_id); WANT_MRK=$(f merkle_program_id); WANT_CFG=$(f config_account)
+TREE=$(f tree_id); WANT_REG=$(f registration_program_id); WANT_CFG=$(f config_account)
 
 fail(){ echo "verify: FAIL: $1" >&2; exit 1; }
 
-# The descriptor's ids go in through the env overrides, so derive_accounts
-# reads them instead of whatever record the running HOME holds. Given the
+# The descriptor's program id goes in through the env override, so
+# derive_accounts reads it instead of whatever record the running HOME holds. Given the
 # owner and the label beside the tree id, it refuses a tree id that is not
 # theirs; a descriptor from before owned registries names neither.
 OWNER=$(jq -r '.owner_account // empty' "$DEP_DIR/deployment.json")
@@ -49,7 +49,7 @@ else
   OWNER_NOTE="no owner recorded (tree id not cross-checked)"
 fi
 DERIVED=$(cd "$REPO/lez-rln" && LEZ_RLN_TREE_ID_HEX="$TREE" \
-  LEZ_RLN_REGISTRATION_PROGRAM_ID="$WANT_REG" LEZ_RLN_MERKLE_PROGRAM_ID="$WANT_MRK" "$DERIVE") \
+  LEZ_RLN_REGISTRATION_PROGRAM_ID="$WANT_REG" "$DERIVE") \
   || fail "tree id is not the one owner $OWNER holds under label '$LABEL'"
 GOT_CFG=$(echo "$DERIVED" | jq -r .config_account)
 [ "$GOT_CFG" = "$WANT_CFG" ] || fail "config account mismatch (tree_id/program_id inconsistent)
@@ -58,16 +58,13 @@ GOT_CFG=$(echo "$DERIVED" | jq -r .config_account)
 
 RECORD="${HOME:-.}/.logos-lez-rln/programs_${TREE}.json"
 if [ -f "$RECORD" ]; then
-  REC_REG=$(jq -re .registration_program_id "$RECORD"); REC_MRK=$(jq -re .merkle_program_id "$RECORD")
+  REC_REG=$(jq -re .registration_program_id "$RECORD")
   [ "$REC_REG" = "$WANT_REG" ] || fail "registration program id differs from the record $RECORD
   descriptor: $WANT_REG
   record:     $REC_REG"
-  [ "$REC_MRK" = "$WANT_MRK" ] || fail "merkle program id differs from the record $RECORD
-  descriptor: $WANT_MRK
-  record:     $REC_MRK"
-  RECORD_NOTE="program ids match $RECORD"
+  RECORD_NOTE="program id matches $RECORD"
 else
-  RECORD_NOTE="no record at $RECORD (program ids not cross-checked)"
+  RECORD_NOTE="no record at $RECORD (program id not cross-checked)"
 fi
 
 if jq -e '.planned == true' "$DEP_DIR/deployment.json" >/dev/null; then

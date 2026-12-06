@@ -3,8 +3,9 @@
 //! The plan (`plan_deployment`) names every id; the deployment secret holds
 //! the keys those ids come from. This tool recomputes the plan from the
 //! secret, refuses a plan file that is not the one these keys derive, checks
-//! the chain before it sends anything, deploys both programs immutable at
-//! the planned accounts, initializes each registry, and reads it all back.
+//! the chain before it sends anything, deploys the registration program
+//! immutable at the planned account, initializes each registry, and reads it
+//! all back.
 //!
 //! Programs are immutable and `Initialize` is one-shot: a wrong binary at a
 //! planned account, or a registry initialized with other parameters, is
@@ -20,8 +21,8 @@
 //! - `--check` stops after the checks and sends nothing.
 //! - `--out <file>` writes the plan as deployed: the plan's JSON with `deployed: true` and the
 //!   payer that paid.
-//! - `--allow-image-change` deploys local guest binaries whose image ids are not the plan's. The
-//!   ids stay the plan's; the code does not.
+//! - `--allow-image-change` deploys a local guest binary whose image id is not the plan's. The ids
+//!   stay the plan's; the code does not.
 //!
 //! `LEZ_RLN_PAYER` pays for everything and names any funded account. Its key
 //! is the one in `LEZ_RLN_PAYER_KEY_FILE` when that is set (the file must
@@ -36,10 +37,10 @@ use std::path::PathBuf;
 use logos_lez_rln::rln::{
     ProgramIds,
     client::{
-        MERKLE_TREE_BINARY, REGISTRATION_BINARY, Wallet, deploy_cost_estimate,
-        deploy_segment_count, ensure_programs, import_key, init_wallet, initial_key_of,
-        initialize_registry, is_initialized, is_tree_initialized, load_programs,
-        program_deployed_at, read_config, read_program_header, registry_owner, resolve_payer,
+        Wallet, deploy_cost_estimate, deploy_segment_count, ensure_programs, import_key,
+        init_wallet, initial_key_of, initialize_registry, is_initialized, load_program,
+        program_deployed_at, read_config, read_program_header, registration_binary, registry_owner,
+        resolve_payer,
     },
     deploy_keys::{
         DEPLOY_NAME_ENV, DEPLOY_SECRET_FILE_ENV, DeployKeys, PAYER_KEY_FILE_ENV, account_of,
@@ -98,7 +99,7 @@ async fn registry_found(
         return Found::Nothing;
     }
     let config = read_config(wallet, programs, &registry.tree_id).await;
-    let found = config_differences(registry, &programs.merkle, &config);
+    let found = config_differences(registry, &config);
     if !found.is_empty() {
         refuse(&format!(
             "the registry {:?} is initialized, but not as planned:\n  {}",
@@ -161,27 +162,17 @@ async fn main() {
         ));
     }
 
-    // ── the binaries the plan was made for ────────────────────────────
-    let (registration_program, merkle_program) = load_programs();
-    let image_changes: Vec<String> = [
-        image_mismatch(&file, "registration_image_id", &registration_program.id()),
-        image_mismatch(&file, "merkle_image_id", &merkle_program.id()),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    if !image_changes.is_empty() {
+    // ── the binary the plan was made for ──────────────────────────────
+    let registration_program = load_program();
+    if let Some(change) = image_mismatch(&file, "registration_image_id", &registration_program.id())
+    {
         if !allow_image_change {
             refuse(&format!(
-                "the local guest binaries are not the plan's (--allow-image-change deploys them \
-                 anyway):\n  {}",
-                image_changes.join("\n  ")
+                "the local guest binary is not the plan's (--allow-image-change deploys it \
+                 anyway):\n  {change}"
             ));
         }
-        println!(
-            "Deploying other images than the plan's:\n  {}",
-            image_changes.join("\n  ")
-        );
+        println!("Deploying another image than the plan's:\n  {change}");
     }
 
     // ── the chain, before anything is sent ────────────────────────────
@@ -221,34 +212,18 @@ async fn main() {
         "registration program",
     )
     .await;
-    let merkle_found = program_found(
-        &wallet,
-        plan.programs.merkle,
-        &merkle_program,
-        "merkle program",
-    )
-    .await;
     let mut segments = 0;
-    for (found, path, what, account) in [
-        (
-            merkle_found,
-            MERKLE_TREE_BINARY,
-            "Merkle program",
-            plan.programs.merkle,
-        ),
-        (
-            registration_found,
-            REGISTRATION_BINARY,
-            "Registration program",
-            plan.programs.registration,
-        ),
-    ] {
-        if found == Found::Nothing {
-            segments += segments_of(path);
-            println!("  {what}: to deploy at {account}");
-        } else {
-            println!("  {what}: deployed at {account}");
-        }
+    if registration_found == Found::Nothing {
+        segments += segments_of(&registration_binary());
+        println!(
+            "  Registration program: to deploy at {}",
+            plan.programs.registration
+        );
+    } else {
+        println!(
+            "  Registration program: deployed at {}",
+            plan.programs.registration
+        );
     }
     let mut pending = 0;
     for registry in &plan.registries {
@@ -258,18 +233,15 @@ async fn main() {
         } else {
             registry_found(&wallet, &plan.programs, registry).await
         };
-        let tree = found == Found::AsPlanned
-            && is_tree_initialized(&wallet, &plan.programs, &registry.tree_id).await;
-        if !tree {
+        if found == Found::Nothing {
             pending += 1;
         }
         println!(
             "  Registry {:?}: {} at {}",
             registry.label,
-            match (found, tree) {
-                (Found::Nothing, _) => "to initialize",
-                (Found::AsPlanned, false) => "initialized, its tree is not",
-                (Found::AsPlanned, true) => "initialized",
+            match found {
+                Found::Nothing => "to initialize",
+                Found::AsPlanned => "initialized",
             },
             registry.config_account
         );
@@ -298,7 +270,6 @@ async fn main() {
     let programs = ensure_programs(
         &mut wallet,
         &registration_program,
-        &merkle_program,
         KnownProgramIds::default(),
         Some(&keys),
     )
@@ -325,22 +296,22 @@ async fn main() {
 
     // ── read it back ──────────────────────────────────────────────────
     println!("\nReading the deployment back...");
-    for (header, what) in [
-        (programs.registration, "registration program"),
-        (programs.merkle, "merkle program"),
-    ] {
-        let immutable = read_program_header(&wallet, header)
-            .await
-            .unwrap_or_else(|| refuse(&format!("the {what} at {header} holds no header")))
-            .immutable;
-        if !immutable {
-            refuse(&format!("the {what} at {header} is not immutable"));
-        }
+    let header = programs.registration;
+    let immutable = read_program_header(&wallet, header)
+        .await
+        .unwrap_or_else(|| {
+            refuse(&format!(
+                "the registration program at {header} holds no header"
+            ))
+        })
+        .immutable;
+    if !immutable {
+        refuse(&format!(
+            "the registration program at {header} is not immutable"
+        ));
     }
     for registry in &plan.registries {
-        if registry_found(&wallet, &programs, registry).await != Found::AsPlanned
-            || !is_tree_initialized(&wallet, &programs, &registry.tree_id).await
-        {
+        if registry_found(&wallet, &programs, registry).await != Found::AsPlanned {
             refuse(&format!(
                 "the registry {:?} is not initialized",
                 registry.label

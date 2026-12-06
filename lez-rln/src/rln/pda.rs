@@ -1,17 +1,14 @@
 //! Program-Derived Account derivations for the RLN registration program.
 //!
 //! Every PDA address is `for_public_pda(program, seed)` with the seed from
-//! `rln_layouts` (`config_seed`, `membership_seed`, `main_seed`): the one
-//! definition the guest checks its receivers against and the host uses both
-//! to address actors and to admit the ones that do not exist yet.
+//! `rln_layouts` (`config_seed`, `membership_seed`): the one definition the
+//! guest checks its receivers against and the host uses both to address
+//! actors and to admit the ones that do not exist yet.
 
 use nssa::AccountId;
 use nssa_core::program::PdaSeed;
 pub use rln_layouts::{config_seed, membership_seed};
 
-// `tree_main` is a PDA of the registration program's id, but its canonical
-// derivation lives next to the merkle program's other client code.
-pub use crate::merkle_tree::derive_main_account as derive_tree_main_account;
 pub use crate::spel_seeds::{combine_seeds, derive_pda, label_seed};
 
 /// Config account: `seeds = [literal("config"), arg("tree_id")]`.
@@ -72,14 +69,8 @@ mod tests {
         let p = mock_program_id();
         let t = tree_id_a();
         let config = derive_config_account(&p, &t);
-        let main = derive_tree_main_account(&p, &t);
         let mem = derive_membership_account(&p, &t, &[3u8; 32]);
-        let all = [&config, &main, &mem];
-        for (i, a) in all.iter().enumerate() {
-            for b in all.iter().skip(i + 1) {
-                assert_ne!(a, b, "PDA types must be distinct");
-            }
-        }
+        assert_ne!(config, mem, "PDA types must be distinct");
     }
 
     #[test]

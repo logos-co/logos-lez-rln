@@ -2,8 +2,8 @@
 //!
 //! Every account a deployment creates is a keyed account or a PDA hanging
 //! off one: a program lives at the account its header key signs for, a
-//! registry's tree id is `owner_tree_id(owner, label)`, and the config, tree
-//! and membership accounts are PDAs of the registration program. Derive the
+//! registry's tree id is `owner_tree_id(owner, label)`, and the config and
+//! membership accounts are PDAs of the registration program. Derive the
 //! keys from one secret and a deployment name, and every id is a function of
 //! those two: computable today, reproduced by any later deploy.
 //!
@@ -18,7 +18,7 @@
 //!
 //! | key | role |
 //! |---|---|
-//! | a program's header | `"program"`, `"registration"` or `"merkle"` |
+//! | a program's header | `"program"`, `"registration"` |
 //! | a program's segment | `"segment"`, the program, its image id, `u32(attempt)`, `u32(index)` |
 //! | the registry owner | `"registry-owner"` |
 //! | a registry's treasury | `"treasury"`, the tree label |
@@ -56,18 +56,16 @@ pub const PAYER_KEY_FILE_ENV: &str = "LEZ_RLN_PAYER_KEY_FILE";
 
 const DOMAIN: &str = "lez-rln/deploy-key/v1";
 
-/// The two programs a deployment places.
+/// The programs a deployment places.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProgramRole {
     Registration,
-    Merkle,
 }
 
 impl ProgramRole {
     const fn label(self) -> &'static str {
         match self {
             Self::Registration => "registration",
-            Self::Merkle => "merkle",
         }
     }
 }
@@ -216,12 +214,10 @@ mod tests {
         let image = [9u32; 8];
         vec![
             account_of(&keys.program_header(ProgramRole::Registration)),
-            account_of(&keys.program_header(ProgramRole::Merkle)),
             account_of(&keys.program_segment(ProgramRole::Registration, &image, 0, 0)),
             account_of(&keys.program_segment(ProgramRole::Registration, &image, 0, 1)),
             account_of(&keys.program_segment(ProgramRole::Registration, &image, 1, 0)),
-            account_of(&keys.program_segment(ProgramRole::Merkle, &image, 0, 0)),
-            account_of(&keys.program_segment(ProgramRole::Merkle, &[8u32; 8], 0, 0)),
+            account_of(&keys.program_segment(ProgramRole::Registration, &[8u32; 8], 0, 0)),
             account_of(&keys.registry_owner()),
             account_of(&keys.treasury(&label_seed("relay"))),
             account_of(&keys.treasury(&label_seed("mix"))),

@@ -21,13 +21,12 @@
 #
 # For ids that are known before the chain exists, plan.sh and deploy.sh.
 #
-# Program ids are deployment state: each program's account id is the header
-# account run_setup creates and signs, not a function of the guest .bin.
-# run_setup records both in $HOME/.logos-lez-rln/programs_<tree>.json; this
-# script copies them into deployment.json as registration_program_id and
-# merkle_program_id. To reuse programs already on the chain, export
-# LEZ_RLN_REGISTRATION_PROGRAM_ID / LEZ_RLN_MERKLE_PROGRAM_ID (64 hex each)
-# before running; run_setup then deploys only what those do not name.
+# Program ids are deployment state: the registration program's account id is
+# the header account run_setup creates and signs, not a function of the guest
+# .bin (RLN 0.5 deploys no other program). run_setup records it in
+# $HOME/.logos-lez-rln/programs_<tree>.json; this script copies it into
+# deployment.json as registration_program_id. To reuse a program already on
+# the chain, export LEZ_RLN_REGISTRATION_PROGRAM_ID (64 hex) before running.
 #
 # The rate-limit range a registry accepts is its own (config state, not a
 # program constant): LEZ_RLN_MIN_RATE_LIMIT / LEZ_RLN_MAX_RATE_LIMIT (default
@@ -101,9 +100,7 @@ fi
 # `sequencers` (v0.3.0), flat `sequencer_addr` (module). calibration_limit: see
 # stage.sh — opening the wallet probes calibration_limit times (default 100).
 # gas_limit: the wallet's own default is 10,000,000, the block cap, and it is set
-# here so a change of default cannot lower it. A registration costs about
-# 9.1M — an on-chain merkle insert is one Poseidon compression, roughly
-# 902,000 cycles, per level of tree depth, and gas is cycles. A wallet that
+# here so a change of default cannot lower it. Gas is cycles. A wallet that
 # declares too little has its transaction refused for running out of gas, with
 # nothing in the reply naming the limit it hit. MAX_GAS_EXEC (10M) is the
 # ceiling the protocol enforces; declaring more is refused outright.
@@ -141,14 +138,12 @@ if grep -q "^Registry already initialized" "$LOG"; then
 fi
 export LEZ_RLN_TREE_ID_HEX="$TREE"
 CFG=$(grep -E "^Config account:" "$LOG" | awk '{print $NF}')
-# The program ids come from run_setup's record, the same file every tool reads
-# back; the printed lines must agree with it.
+# The program id comes from run_setup's record, the same file every tool reads
+# back; the printed line must agree with it.
 RECORD="$WS/.logos-lez-rln/programs_${TREE}.json"
 [ -f "$RECORD" ] || { echo "provision: FAIL: run_setup wrote no program record at $RECORD" >&2; exit 1; }
 REG=$(jq -re .registration_program_id "$RECORD")
-MRK=$(jq -re .merkle_program_id "$RECORD")
 [ "$(grep -E "^Registration program:" "$LOG" | awk '{print $NF}')" = "$REG" ] || { echo "provision: FAIL: run_setup's registration program != recorded $REG" >&2; exit 1; }
-[ "$(grep -E "^Merkle program:" "$LOG" | awk '{print $NF}')" = "$MRK" ] || { echo "provision: FAIL: run_setup's merkle program != recorded $MRK" >&2; exit 1; }
 PAY=$(tr -d '\n\r' < "$WS/.logos-lez-rln/payment_account_${TREE}.txt")
 # The treasury is created during setup and is not derivable — it is a plain
 # wallet account, not a PDA — so the descriptor is the only record of where a
@@ -168,19 +163,19 @@ MIN_RATE="${BASH_REMATCH[1]}"; MAX_RATE="${BASH_REMATCH[2]}"
 
 DERIVED=$(cd "$LEZ" && "$DERIVE")
 dget(){ echo "$DERIVED" | jq -r ".$1"; }
-[ "$(dget registration_program_id)" = "$REG" ] && [ "$(dget merkle_program_id)" = "$MRK" ] || { echo "provision: FAIL: derive_accounts program ids != recorded ids" >&2; exit 1; }
+[ "$(dget registration_program_id)" = "$REG" ] || { echo "provision: FAIL: derive_accounts program id != recorded id" >&2; exit 1; }
 [ "$(dget config_account)" = "$CFG" ] || { echo "provision: FAIL: derived config != run_setup config" >&2; exit 1; }
 
 DEP_DIR="$OUTROOT/$NAME"; mkdir -p "$DEP_DIR"
 cp "$WS/storage.json" "$DEP_DIR/storage.json"
 jq -n \
   --arg name "$NAME" --arg tree "$TREE" --arg seq "$SEQUENCER" \
-  --arg reg "$REG" --arg mrk "$MRK" \
+  --arg reg "$REG" \
   --arg cfg "$CFG" --arg pay "$PAY" --arg treasury "$TREASURY" \
   --argjson min_rate "$MIN_RATE" --argjson max_rate "$MAX_RATE" \
   --arg treasury_pk "$TREASURY_PK" --arg payer_pk "$PAYER_PK" \
   --arg owner "$OWNER" --arg label "$LABEL" \
-  '{name:$name, tree_id:$tree, sequencer:$seq, registration_program_id:$reg, merkle_program_id:$mrk, config_account:$cfg, payer_account:$pay, treasury_account:$treasury, min_rate_limit:$min_rate, max_rate_limit:$max_rate, payer_public_key:$payer_pk, treasury_public_key:$treasury_pk, owner_account:$owner, tree_label:$label}' \
+  '{name:$name, tree_id:$tree, sequencer:$seq, registration_program_id:$reg, config_account:$cfg, payer_account:$pay, treasury_account:$treasury, min_rate_limit:$min_rate, max_rate_limit:$max_rate, payer_public_key:$payer_pk, treasury_public_key:$treasury_pk, owner_account:$owner, tree_label:$label}' \
   > "$DEP_DIR/deployment.json"
 
 echo "provision: wrote $DEP_DIR/{deployment.json,storage.json}"

@@ -8,9 +8,22 @@ A **deployment** = one on-chain RLN instance, fully captured by two files:
 
 ```
 deployments/<name>/
-  deployment.json   # tree_id + sequencer + both program ids + derived config + payer/treasury
+  deployment.json   # tree_id + sequencer + the registration program id + derived config + payer/treasury
   storage.json      # the wallet (holds the payer's keypair); unencrypted, written by a v0.4.0 wallet
 ```
+
+**RLN 0.5 deploys one program.** The registration program keeps no tree: it
+gives each registration the next leaf index and emits one event per action,
+and readers (the RLN zone; `zone_stub` on a local chain) rebuild the depth-20
+tree from the events. There is no merkle program, so a plan, a descriptor and
+`env.sh` name `registration_program_id` alone; `merkle_program_id`,
+`merkle_image_id`, `tree_main_account` and `LEZ_RLN_MERKLE_PROGRAM_ID` are
+gone. The live 0.4 deployment keeps its two programs and its record
+(`expected/devnet-0.4.json`, unchanged); `plan.sh` and `deploy.sh` refuse to
+hold a 0.5 plan to it. The 0.5 testnet deployment is named `testnet-0.5` and
+has no expected file yet. Never plan 0.5 under a 0.4 name: the same secret and
+name derive the same program header account, which the 0.4 program already
+holds, immutable, so that deploy can only be refused.
 
 `deployment.json`:
 
@@ -20,7 +33,6 @@ deployments/<name>/
   "tree_id": "<64 hex>",
   "sequencer": "<url>",
   "registration_program_id": "<64 hex>",
-  "merkle_program_id": "<64 hex>",
   "config_account": "<base58>",
   "payer_account": "<base58>",
   "treasury_account": "<base58>",
@@ -45,15 +57,14 @@ can initialize that registry, and the same owner and label always name the
 same one. Descriptors from before this rule name neither field; they describe
 registries of the earlier program.
 
-**Program ids are recorded, not derived.** A program's account id is the header account its
+**The program id is recorded, not derived.** A program's account id is the header account its
 deployer created and signed in `run_setup`; it is not a function of the guest `.bin`.
-`run_setup` writes both ids to `~/.logos-lez-rln/programs_<tree_hex>.json`, `provision.sh`
-copies them into `registration_program_id` / `merkle_program_id`, and `stage.sh`'s `env.sh`
-exports them as `LEZ_RLN_REGISTRATION_PROGRAM_ID` / `LEZ_RLN_MERKLE_PROGRAM_ID`, which every
-tool reads in preference to the record.
+`run_setup` writes it to `~/.logos-lez-rln/programs_<tree_hex>.json`, `provision.sh`
+copies it into `registration_program_id`, and `stage.sh`'s `env.sh` exports it as
+`LEZ_RLN_REGISTRATION_PROGRAM_ID`, which every tool reads in preference to the record.
 
-`tree_id` and the registration program id together determine `config` and `tree_main`, which
-are **derived** PDAs of `(registration_program_id, tree_id)`; `payer_account` is a **pointer
+`tree_id` and the registration program id together determine `config`, a **derived** PDA of
+`(registration_program_id, tree_id)`; `payer_account` is a **pointer
 into the wallet**. `treasury_account` is neither — it is a plain account created at
 provisioning time, so the descriptor is the only record of where a registry's revenue
 accrues. A stale `config` can't silently disagree with the ids (`verify.sh`). All scripts are
@@ -92,8 +103,8 @@ bash tools/deployments/stage.sh <deployment_dir> <out_dir>
 Emits the flat files `run_setup`/`register_member`/node daemons already expect
 (`storage.json.seed`, `wallet_config.json`, `config_account.txt`,
 `payer_account.txt`, `treasury_account.txt`, `env.sh`). `env.sh` exports
-`LEE_WALLET_HOME_DIR`, `LEZ_RLN_TREE_ID_HEX`, `LEZ_RLN_PAYER` and both program ids.
-Requires both program ids as 64-hex fields, asserts the wallet has
+`LEE_WALLET_HOME_DIR`, `LEZ_RLN_TREE_ID_HEX`, `LEZ_RLN_PAYER` and the program id.
+Requires the program id as a 64-hex field, asserts the wallet has
 `key_chain.accounts`, and that it actually contains the descriptor's payer account —
 a mismatched wallet fails at stage time, not at runtime. The treasury is only ever
 credited, so no wallet need hold it.
@@ -113,8 +124,8 @@ credited, so no wallet need hold it.
 # The registry's label defaults to the name; the tree id is read back.
 bash tools/deployments/provision.sh --name my-run --payer <account-id>
 
-# reuse programs already on the chain: export their header ids first.
-LEZ_RLN_REGISTRATION_PROGRAM_ID=<64hex> LEZ_RLN_MERKLE_PROGRAM_ID=<64hex> \
+# reuse a program already on the chain: export its header id first.
+LEZ_RLN_REGISTRATION_PROGRAM_ID=<64hex> \
   bash tools/deployments/provision.sh --name my-run --payer <account-id>
 
 # a registry with its own rate-limit range (config state, per registry; the
@@ -220,7 +231,7 @@ behind.
 
 **Handing a deployment to someone else.** Two things travel: the public plan
 and the env file. Both values in the file are random. The first is the
-deployment secret: the two program header keys, the owner and the treasuries
+deployment secret: the program header key, the owner and the treasuries
 derive from it. The second is the account secret of the payer, an ordinary LEZ
 account, funded by the initial key `plan.sh` prints:
 
@@ -236,8 +247,8 @@ one more key of the secret, another account under each name.
 Plan with it, then send `deployments/<name>/plan.json` (public: these are the
 values to expect) and, over a private channel, the env file. The other side
 needs this repo at the same commit, the three tools built, and the guest
-binaries built as the top-level `README.md` says: they are not in the repo,
-and `plan.json` names their image ids. Then:
+binary built as the top-level `README.md` says: it is not in the repo, and
+`plan.json` names its image id. Then:
 
 ```bash
 bash tools/deployments/deploy.sh --plan-dir deployments/<name> --env-file <file> --check
@@ -245,7 +256,7 @@ bash tools/deployments/deploy.sh --plan-dir deployments/<name> --env-file <file>
 ```
 
 The chain ends up holding that plan, or the run refuses before it sends
-anything: a `plan.json` the secret does not derive, other guest images, a
+anything: a `plan.json` the secret does not derive, another guest image, a
 planned account that holds something else, a payer that is not funded there.
 The registry parameters are the plan's, whatever their environment says. The
 `storage.json` a deploy writes is a key file (the payer, the owner, the
@@ -257,25 +268,18 @@ states what a plan of that name must say, and both scripts hold a run to it:
 anything (`tools/deployments/expected.sh`). A run that gives another program
 id, config account, tree id, owner, treasury, rate bound, price, duration or
 guest image is refused with every difference named: another secret, another
-label, a parameter changed by an argument or by a `LEZ_RLN_*` variable, guest
-binaries that are missing or are not the recorded ones. `--allow-image-change`
+label, a parameter changed by an argument or by a `LEZ_RLN_*` variable, a
+guest binary that is missing or is not the recorded one. `--allow-image-change`
 is refused for it too. The payer, the reference and the sequencer are a run's
 own and are not on record, so the same deployment is planned for any chain
 and paid by any account.
 
-`expected/devnet-0.4.json` is the testnet's deployment: the ids and program
-images the devnet holds, taken from that chain's read-back (`deployed.json`),
-with memberships active for 90 days. Plan it with the duration named:
-
-```bash
-LEZ_RLN_ACTIVE_DURATION_SECS=7776000 bash tools/deployments/plan.sh \
-     --env-file <file> --name devnet-0.4 --reference testnet \
-     --sequencer https://testnet.lez.logos.co/ \
-     --registry relay:100:600 --registry mix:20:100
-```
-
-`deploy.sh` takes the duration from the plan. The devnet's own two registries
-were initialized with 30 days and stay so: its plan is refused under this name.
+`expected/devnet-0.4.json` is the RLN 0.4 testnet deployment: the ids and the
+two program images the chain holds, taken from its read-back
+(`deployed.json`), with memberships active for 90 days. It records a merkle
+program, and these tools plan none, so a plan under that name is refused as
+one of another release, before any value is compared. It is kept as the
+record of what is live, for the 0.4 tools.
 
 To record another deployment, plan it once and keep the fields that must not
 move:
@@ -283,7 +287,6 @@ move:
 ```bash
 jq '{format: "lez-rln-expected-deployment", version: 1, name: .name,
      plan: ({registration_program_id, registration_program_account, registration_image_id,
-             merkle_program_id, merkle_program_account, merkle_image_id,
              owner_account, owner_public_key, registries})}' \
    deployments/<name>/plan.json > tools/deployments/expected/<name>.json
 ```
@@ -308,8 +311,8 @@ deployed there.
 
 - *The secret is the deployment.* Lost before the deploy, the planned ids can
   never be reached. Leaked before the deploy, someone else can deploy their
-  code at your program accounts or initialize your registries. After the
-  deploy the header keys are spent (the programs are immutable), and the
+  code at your program account or initialize your registries. After the
+  deploy the header key is spent (the program is immutable), and the
   owner key can only make further registries of its own.
 - *Mistakes are permanent.* A program is deployed immutable and `Initialize`
   is one-shot. `deploy.sh` therefore checks every planned account before it
@@ -323,9 +326,11 @@ deployed there.
   treasury are in `plan.json`, and `deploy.sh` initializes with exactly those
   and reads them back; changing them does not change the id. A preset's rate
   limit has to lie inside the planned bounds.
-- *The code is not part of the id.* `plan.json` records the image ids of the
-  guest binaries present when it was made, and `deploy.sh` refuses others
-  unless told `--allow-image-change`.
+- *The code is not part of the id.* `plan.json` records the image id of the
+  guest binary present when it was made, and `deploy.sh` refuses another
+  unless told `--allow-image-change`. `LEZ_RLN_GUEST_DIR` names the directory
+  of the `rln_registration.bin` the tools read, in place of
+  `lez-rln/methods/guest/target/riscv32im-risc0-zkvm-elf/docker/`.
 - *A name is one deployment.* The name is part of every key the secret
   derives, so a rehearsal under another name shares no account with the real
   one. Use that: a LEZ transaction names no chain, so one signed on a
@@ -361,10 +366,10 @@ Re-derives `config_account` from the descriptor's `registration_program_id` and 
 (via `derive_accounts`, reusing the real PDA math) and diffs the descriptor's cache. When
 the descriptor names `owner_account` and `tree_label`, the tree id must be the one that
 owner holds under that label. A planned descriptor passes without a wallet. If
-`~/.logos-lez-rln/programs_<tree_hex>.json` exists it must name the descriptor's two
-program ids; otherwise that cross-check is skipped and says so. Then it runs `stage.sh`'s
-wallet binding. Program ids cannot be re-derived from the guest binaries, so this does not
-detect a rebuilt guest: `run_setup` checks that each program header carries the local
-binary's image id when it deploys or reuses a program.
+`~/.logos-lez-rln/programs_<tree_hex>.json` exists it must name the descriptor's
+program id; otherwise that cross-check is skipped and says so. Then it runs `stage.sh`'s
+wallet binding. A program id cannot be re-derived from the guest binary, so this does not
+detect a rebuilt guest: `run_setup` checks that the program header carries the local
+binary's image id when it deploys or reuses the program.
 Staging itself trusts the descriptor (so it needs no toolchain); `verify.sh` is the
 dev/CI gate that keeps the cached `config` honest.

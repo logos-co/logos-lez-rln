@@ -10,8 +10,9 @@
 #
 # Runs deploy_plan in a throwaway wallet home: it recomputes the plan from the
 # secret and refuses a plan.json these keys do not derive, checks every
-# planned account on the chain before sending anything, deploys both programs
-# immutable at the planned accounts, initializes each registry (signed by the
+# planned account on the chain before sending anything, deploys the
+# registration program immutable at its planned account (RLN 0.5 has no
+# merkle program), initializes each registry (signed by the
 # deployment's owner), and reads it all back. Then it turns each planned
 # descriptor into a deployed one, {deployment.json, storage.json}, and runs
 # verify.sh on it.
@@ -36,9 +37,9 @@
 # (env-file.sh). It is read as text, never sourced, and takes the place of
 # --secret-file and --payer-key-file: give the file the plan was made with.
 #
-# The code. plan.json records the image ids of the guest binaries it was made
-# beside, and a deploy of other binaries is refused: the ids would be the
-# plan's, the code would not. --allow-image-change deploys them anyway.
+# The code. plan.json records the image id of the guest binary it was made
+# beside, and a deploy of another binary is refused: the ids would be the
+# plan's, the code would not. --allow-image-change deploys it anyway.
 #
 # Waiting. The wallet looks for a transaction it sent and, while no block
 # holds it, sleeps --poll-interval before the next look, 14 times at most:
@@ -103,7 +104,7 @@ NAME=$(jq -re .name "$PLAN"); SEQUENCER=$(jq -re .sequencer "$PLAN")
 # chain is asked anything.
 expected_values_check deploy "$NAME" "$PLAN" || { echo "deploy: nothing was sent" >&2; exit 1; }
 EXPECTED=$(expected_values_file "$NAME")
-if [ -n "$IMAGES" ] && [ -n "$EXPECTED" ] && jq -e '.plan | has("registration_image_id") or has("merkle_image_id")' "$EXPECTED" >/dev/null; then
+if [ -n "$IMAGES" ] && [ -n "$EXPECTED" ] && jq -e '.plan | has("registration_image_id")' "$EXPECTED" >/dev/null; then
   echo "deploy: FAIL: --allow-image-change, but $EXPECTED fixes the image ids of deployment '$NAME'" >&2; exit 1
 fi
 if [ -n "$PAYER" ] && [ -z "$ADOPT" ] && [ -z "$PAYER_KEY" ]; then
@@ -137,7 +138,8 @@ export LEZ_RLN_DEPLOY_SECRET_FILE="$SECRET" LEZ_RLN_PAYER="$PAYER" RISC0_DEV_MOD
 unset LEZ_RLN_PAYER_KEY_FILE
 [ -z "$PAYER_KEY" ] || export LEZ_RLN_PAYER_KEY_FILE="$PAYER_KEY"
 export DYLD_FRAMEWORK_PATH="${DYLD_FRAMEWORK_PATH:-/Library/Developer/CommandLineTools/Library/Frameworks}"
-# From lez-rln/: the guest binaries are read by a relative path.
+# From lez-rln/: the guest binary is read by a relative path, unless
+# LEZ_RLN_GUEST_DIR names its directory.
 ( cd "$LEZ" && "$DEPLOY_BIN" --plan "$PLAN" --out "$WS/deployed.json" $CHECK $IMAGES )
 if [ -n "$CHECK" ]; then echo "deploy: checked only; nothing sent."; exit 0; fi
 
@@ -150,7 +152,7 @@ for ((i = 0; i < COUNT; i++)); do
   jq --argjson i "$i" '.registries[$i] as $r | {
       name: (.name + "-" + $r.label),
       tree_id: $r.tree_id, sequencer: .sequencer,
-      registration_program_id: .registration_program_id, merkle_program_id: .merkle_program_id,
+      registration_program_id: .registration_program_id,
       config_account: $r.config_account,
       payer_account: .payer_account, treasury_account: $r.treasury_account,
       min_rate_limit: $r.min_rate_limit, max_rate_limit: $r.max_rate_limit,

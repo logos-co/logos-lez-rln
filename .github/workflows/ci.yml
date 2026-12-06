@@ -142,13 +142,8 @@ jobs:
           RISC0_DOCKER_CONTAINER_TAG: r0.1.88.0
         run: cargo risczero build --manifest-path lez-rln/methods/guest/Cargo.toml
 
-      - name: Check guest binaries exist and are non-empty
-        run: |
-          set -eu
-          base="lez-rln/methods/guest/target/riscv32im-risc0-zkvm-elf/docker"
-          for b in rln_registration incremental_merkle_tree; do
-            test -s "${base}/${b}.bin"
-          done
+      - name: Check the guest binary exists and is non-empty
+        run: test -s lez-rln/methods/guest/target/riscv32im-risc0-zkvm-elf/docker/rln_registration.bin
 
       - name: State tests (through the zkVM, dev mode)
         run: cargo test --manifest-path lez-rln/Cargo.toml --lib state_tests --features rc5-state-tests
