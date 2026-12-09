@@ -33,6 +33,11 @@
 # 100 / 600) set it at Initialize, and deployment.json records it as
 # min_rate_limit / max_rate_limit.
 #
+# The Zone channel on Bedrock that carries the registry's batches is the
+# registry's own too: LEZ_RLN_ZONE_CHANNEL_ID_HEX (the channel id, 64 hex) sets
+# it at Initialize, for the registry's life, and deployment.json records it as
+# zone_channel_id. Unset, the registry names no channel (all zeros).
+#
 # There is no funding policy left to choose. A membership is paid for in the
 # NATIVE asset by the account that signs the Register transaction, which is
 # also its fee payer — one account, one balance. No program can mint native, so
@@ -111,6 +116,7 @@ fi
 # whatever this says, and the payer's reserve must cover that x base fee.
 jq -n --arg s "$SEQUENCER" '{sequencer_addr:$s, sequencer:{sequencer_addr:$s}, sequencers:[{sequencer_addr:$s}], seq_poll_timeout:"30s", seq_tx_poll_max_blocks:15, seq_poll_max_retries:10, seq_block_poll_max_amount:100, gas_limit:10000000, multi_sequencer_client_config:{distribution_limit:1, calibration_limit:3}}' > "$WS/wallet_config.json"
 
+echo "provision: zone_channel=${LEZ_RLN_ZONE_CHANNEL_ID_HEX:-none}"
 echo "provision: label=$LABEL sequencer=$SEQUENCER payer=$PAYER (deploying via run_setup — several min)"
 # The executor needs the r0vm that matches risc0-zkvm (3.1.0); a machine whose
 # default r0vm is older names the newer one in RISC0_SERVER_PATH. Looked up
@@ -160,6 +166,9 @@ PAYER_PK=$(grep -E "^Payer public key:" "$LOG" | awk '{print $NF}')
 BOUNDS=$(grep -E "^  Rate limit bounds:" "$LOG" | awk '{print $NF}')
 [[ "$BOUNDS" =~ ^([0-9]+)\.\.=([0-9]+)$ ]] || { echo "provision: FAIL: run_setup printed no rate limit bounds" >&2; exit 1; }
 MIN_RATE="${BASH_REMATCH[1]}"; MAX_RATE="${BASH_REMATCH[2]}"
+# Read back from the config by run_setup, so it is what the chain holds.
+ZONE_CHANNEL=$(grep -E "^Zone channel:" "$LOG" | awk '{print $NF}')
+[[ "$ZONE_CHANNEL" =~ ^[0-9a-f]{64}$ ]] || { echo "provision: FAIL: run_setup printed no Zone channel id" >&2; exit 1; }
 
 DERIVED=$(cd "$LEZ" && "$DERIVE")
 dget(){ echo "$DERIVED" | jq -r ".$1"; }
@@ -174,8 +183,8 @@ jq -n \
   --arg cfg "$CFG" --arg pay "$PAY" --arg treasury "$TREASURY" \
   --argjson min_rate "$MIN_RATE" --argjson max_rate "$MAX_RATE" \
   --arg treasury_pk "$TREASURY_PK" --arg payer_pk "$PAYER_PK" \
-  --arg owner "$OWNER" --arg label "$LABEL" \
-  '{name:$name, tree_id:$tree, sequencer:$seq, registration_program_id:$reg, config_account:$cfg, payer_account:$pay, treasury_account:$treasury, min_rate_limit:$min_rate, max_rate_limit:$max_rate, payer_public_key:$payer_pk, treasury_public_key:$treasury_pk, owner_account:$owner, tree_label:$label}' \
+  --arg owner "$OWNER" --arg label "$LABEL" --arg zone_channel "$ZONE_CHANNEL" \
+  '{name:$name, tree_id:$tree, sequencer:$seq, registration_program_id:$reg, config_account:$cfg, payer_account:$pay, treasury_account:$treasury, min_rate_limit:$min_rate, max_rate_limit:$max_rate, payer_public_key:$payer_pk, treasury_public_key:$treasury_pk, owner_account:$owner, tree_label:$label, zone_channel_id:$zone_channel}' \
   > "$DEP_DIR/deployment.json"
 
 echo "provision: wrote $DEP_DIR/{deployment.json,storage.json}"

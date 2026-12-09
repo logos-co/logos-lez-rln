@@ -96,13 +96,16 @@
   program debits it only if the message carries a grant over the payer, which
   needs the payer to be a declared signer and the sending handler to attach
   the grant, and credits the treasury by an async `Credit` that lands in the same
-  transaction only because the treasury's native actor is declared. The
-  handlers attach the payer's grant only when the delivery holds it
-  (`payer_grant`): for a payer that did not sign, the native program then
-  refuses as `UnauthorizedSender`, where an unconditional attach would fail
-  the transaction as `UnheldGrant`, a fault of our program. `Extend` carries
-  the grant two hops: membership to config (`ChargeRenewal`), config to the
-  payment.
+  transaction only because the treasury's native actor is declared.
+  `Register` and `Extend` refuse a payer that did not sign before any payment
+  is asked for (`require_signed_by_holder`: the root call holds no grant over
+  its native balance), a guest panic at the full declared gas. The handlers
+  still attach the payer's grant only when the delivery holds it
+  (`payer_grant`): a payment that arrived without one would be refused by the
+  native program as `UnauthorizedSender`, where an unconditional attach would
+  fail the transaction as `UnheldGrant`, a fault of our program. `Extend`
+  carries the grant two hops: membership to config (`ChargeRenewal`), config
+  to the payment.
 - Every actor a transaction touches must be declared (`public_actors`) and
   admitted: exist on chain, sign, be reached by a sync message carrying its
   PDA seed, or carry `admission_evidence` (`Pda { program, seed }` /
@@ -282,15 +285,58 @@ exists (`plan_deployment`, `deploy_plan`, `tools/deployments/plan.sh` and
   `rust-poseidon-bn254-pure` at the pinned rev does not compile with 1.97:
   build with 1.91.1 or the docker builder (1.88).
 
-## Renewal is priced, not permissioned
-`extend` deliberately does not check caller identity — `MembershipState`
-records no owner, and a third party paying for someone's renewal is
-harmless. What is not harmless is renewal being FREE: `erase` reclaims a
-membership's `rate_limit` only once it expires, so anyone could keep
-abandoned memberships alive one cheap tx per grace window and pin
-`current_total_rate_limit` at `max_total_rate_limit`, blocking all new
-registrations. `extend` charges `rate_limit * price_per_unit` — the same as
-registering — which also gives `active_duration` economic force.
+## A membership has a holder; renewal is the holder's, and priced
+- `MembershipState.holder` (the last field, 32 bytes at offset 64; the state
+  is 96 bytes) is the payer of the `Register`. `Register` refuses a payer
+  that did not sign, so nobody is made the holder of a membership it did not
+  ask for. `Extend` requires `payer == holder` and the holder's signature;
+  `Erase` requires the holder's signature; `Slash` stays open to whoever
+  holds the identity secret.
+- A handler learns that an account signed only from a grant, and the grant
+  it looks for is the one over `Actor::native_balance(holder)`: the actor an
+  account signs with. So an `Erase`, which debits nothing, still declares the
+  holder's native balance as a signer
+  (`AccountIdentity::Public(holder).balance()`), and the wallet must hold the
+  holder's key. `extend_membership` and `erase_membership` read the
+  membership and refuse another account before anything is sent; the bins
+  take the holder from `LEZ_RLN_PAYER`.
+- Renewal is still PRICED: `erase` reclaims a membership's `rate_limit` only
+  once it expires, so a free renewal would let a holder keep memberships
+  alive one cheap tx per grace window and pin `current_total_rate_limit` at
+  `max_total_rate_limit`, blocking all new registrations. `extend` charges
+  `rate_limit * price_per_unit`, the same as registering, which also gives
+  `active_duration` economic force.
+- Regressions: `register_records_the_payer_as_the_holder`,
+  `extend_by_an_account_that_is_not_the_holder_is_refused`,
+  `extend_rejects_an_unauthorized_payer`,
+  `erase_by_an_account_that_is_not_the_holder_is_refused`,
+  `slash_by_a_third_party_needs_no_signature_of_the_holder` (state), and the
+  guest unit tests of the same handlers.
+
+## Entry messages are root calls only
+`Register`, `Extend`, `Erase` and `Slash` assert `input.from.is_none()`
+(`require_root_call`): a message another program sends while a transaction
+runs is in no block, so a reader of the chain's blocks would never see what
+it changed. `Initialize` is not held to it: it enters as a root call at the
+owner's account and reaches the config from this program's own actor. The
+in-process chain cannot send a chained call (that takes a second deployed
+program, and this repo builds one guest), so
+`cycle_harness::a_chained_entry_message_is_refused` delivers each message to
+the guest `.bin` directly, once as a root call and once from another
+program's actor; the guest unit tests cover the same with a mock input.
+
+## The config names its Zone channel
+`ConfigState.zone_channel_id` (the last field, 32 bytes at offset 136; the
+state is 168 bytes) is the id of the Zone channel on Bedrock that carries
+the registry's batches. `Initialize` carries it as its last field and writes
+it once; the program never reads it, and no id depends on it. The host takes
+it from `LEZ_RLN_ZONE_CHANNEL_ID_HEX` (64 hex; unset means all zeros, "names
+no channel"), `plan_deployment` per registry from
+`--registry <label>[:<min>:<max>][:<zone channel id>]`, and `deploy_plan`
+from the plan file alone. Both states grew, and neither carries a version:
+a reader built against the earlier `rln-layouts` refuses them by size
+(`CONFIG_STATE_SIZE`, `MEMBERSHIP_STATE_SIZE`), and a plan file from before
+the field is refused by `specs_of`.
 
 ## The tree holds 512 leaves, and that is a lifetime count
 `next_index` only advances and an erased leaf's index is never reused, so

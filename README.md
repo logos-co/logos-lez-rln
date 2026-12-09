@@ -104,6 +104,10 @@ zerokit against that tree's root, and verifies it.
 (unset: the empty label) and prints the tree id. The other tools name the
 tree either by that id (`LEZ_RLN_TREE_ID_HEX`) or by its owner and label
 (`LEZ_RLN_REGISTRY_OWNER=<account id>`, `LEZ_RLN_TREE_LABEL`).
+`LEZ_RLN_ZONE_CHANNEL_ID_HEX` (64 hex characters) names the Zone channel on
+Bedrock that carries the registry's batches; `run_setup` writes it into the
+config for the registry's life and prints it. Unset, the registry names no
+channel (all zeros), which is enough for a local chain with no zone behind it.
 
 `extend_member --id-commitment <hex>`, `slash_member --id-commitment <hex>
 --identity-secret <hex>` and `erase_member --id-commitment <hex>` send one
@@ -111,9 +115,13 @@ tree either by that id (`LEZ_RLN_TREE_ID_HEX`) or by its owner and label
 and print `KEY=value` lines; the flags take `register_member`'s `ID_COMMITMENT`
 and `IDENTITY_SECRET_HASH` (`--identity-secret -` reads it from stdin, off the
 process table). The program takes an Extend only inside the grace
-period and an Erase only once the membership has expired. Exit 1 when the
-membership is missing, or the transaction reverts (fee charged), does not land,
-or has another effect; 2 on bad input.
+period and an Erase only once the membership has expired, and both only from
+the membership's holder, the account that paid for its registration:
+`LEZ_RLN_PAYER` must name it and the wallet must hold its key. Anyone who
+holds the identity secret may slash. Exit 1 when the membership is missing,
+the payer is not the holder of a membership it extends or erases (nothing is
+sent), or the transaction reverts (fee charged), does not land, or has
+another effect; 2 on bad input.
 
 ### Wallets
 
@@ -157,6 +165,10 @@ dates and leaf. Nothing is claimed. What one actor tells another is accepted onl
 from the actor it must come from — a `Release` from anyone but the member's
 own membership, or an `InitMembership` from anyone but the tree's config, is
 refused — because the protocol lets any transaction message any actor.
+The other way round, `Register`, `Extend`, `Slash` and `Erase` are accepted
+only as the root message of a transaction, from no actor at all: a message
+another program sends while a transaction runs is in no block, so a reader of
+the chain's blocks would never see what it changed.
 
 Authorization is per account: a signer, or a PDA whose owning program sends
 to it with the PDA's seed. An actor that does not exist yet (a new config or membership PDA) is admitted by
@@ -226,10 +238,10 @@ message goes to the program: `Initialize` fixes a registry's durations,
 `Register` is `Registered` at the registry's count of earlier successful
 Registers (only a Register moves the config's `next_index`, by one) with
 expiry `now_ms + active + grace`, `Extend` is `Extended` one grace plus one
-active period later, `Slash` and `Erase` are `Slashed` and `Erased`. **It does
-not see the program called by another program, or from the public part of a
-privacy-preserving transaction**: those emit events only the indexer keeps.
-It is a stand-in for local chains, where every transaction against the
+active period later, `Slash` and `Erase` are `Slashed` and `Erased`. The
+program refuses those four from another program, so no such call emits an
+event to miss. **It reads public transactions only**, not privacy-preserving
+ones. It is a stand-in for local chains, where every transaction against the
 program comes from this crate's tools.
 
 `zone_stub` (`src/bin/zone_stub.rs`) serves the RLN zone's HTTP API over those
@@ -290,8 +302,8 @@ zero-padded to 32 bytes (string labels) or passed through (32-byte args).
 
 | Account          | Seeds                                       | Contents                                              |
 |------------------|---------------------------------------------|-------------------------------------------------------|
-| Config           | `["config", tree_id]`                       | Tree ID, price, treasury, rate limit tracking, membership durations, rate bounds, next leaf index (136 B) |
-| Membership       | `["membership", tree_id, id_commitment]`    | Per-identity rate limit, dates and leaf index (64 B) |
+| Config           | `["config", tree_id]`                       | Tree ID, price, treasury, rate limit tracking, membership durations, rate bounds, next leaf index, Zone channel id (168 B) |
+| Membership       | `["membership", tree_id, id_commitment]`    | Per-identity rate limit, dates, leaf index and holder (96 B) |
 
 The treasury is deliberately **not** a PDA. A PDA is spendable only by its
 owning program, and this program has no message that would spend it — so a
@@ -311,8 +323,10 @@ internal to the program's own actors.
 
 **Initialize** (to the owner's own account, which signs) — Writes the config
 PDA of the registry that account owns under the message's label: tree ID,
-price, treasury, rate-limit cap and bounds, membership durations, and
-`next_index` 0. A program is told who signed only for the account a message is
+price, treasury, rate-limit cap and bounds, membership durations, the id of
+the Zone channel on Bedrock that carries the registry's batches (stored for
+readers, never read by the program), and `next_index` 0. A program is told
+who signed only for the account a message is
 delivered to, so the message enters at the owner's account, where the tree id
 is computed, and the program forwards it to that tree's config, which accepts
 it from nowhere else. One-shot: a non-empty state is refused.
@@ -326,25 +340,30 @@ state, which is what makes an `id_commitment` unique, and reverts the whole
 transaction, index and event included). It emits `Registered`. The payer
 signs the transaction and is also its fee payer, so one account and one
 balance cover the whole thing, and `now_ms` dates the membership and pins the
-validity window.
+validity window. The payer must have signed, and the membership records it as
+its **holder**. Root message only.
 
 **Slash** (to the membership) — Anyone can remove a spammer by providing their
-`identity_secret`. The membership verifies `id_commitment =
-hash(identity_secret)`, clears itself, emits `Slashed`, and sends `Release` to
-the config, which uncounts the rate limit.
+`identity_secret`: no signature is asked for, not even the holder's. The
+membership verifies `id_commitment = hash(identity_secret)`, clears itself,
+emits `Slashed`, and sends `Release` to the config, which uncounts the rate
+limit. Root message only.
 
 **Extend** (to the membership) — Renews an existing membership's active
 period (a membership in its grace period can be extended rather than
 re-registered), emits `Extended` with the new expiry, then sends
 `ChargeRenewal` to the config, which moves the registration price from the
-payer to the treasury. Anyone may call it, including on someone else's
-behalf, but it costs the same as registering that membership's rate limit —
-free renewal would let a third party pin an abandoned membership's share of
-the rate-limit budget indefinitely.
+payer to the treasury. Only the holder may call it: the message's payer must
+be the membership's holder and must have signed. It costs the same as
+registering that membership's rate limit: free renewal would let a holder pin
+its membership's share of the rate-limit budget indefinitely. Root message
+only.
 
 **Erase** (to the membership) — Removes an expired membership, emits `Erased`,
 and through `Release` returns the member's rate limit to the pool. Its leaf
-index stays used.
+index stays used. Only the holder may call it: the transaction must be signed
+by the membership's holder, whose native balance it declares as a signer.
+Root message only.
 
 There is no faucet and no free-registration path. A faucet is not expressible
 for the native asset — no program can mint it — so balance arrives only at

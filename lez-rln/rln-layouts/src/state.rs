@@ -13,7 +13,7 @@ use crate::{LEAF_CAPACITY, secs_to_millis};
 
 /// Borsh layout for the registration program's config account.
 ///
-/// Fixed size: 136 bytes. Field declaration order matches the byte layout
+/// Fixed size: 168 bytes. Field declaration order matches the byte layout
 /// (Borsh encodes fixed-width primitives + fixed arrays in declaration order
 /// with no length prefixes).
 ///
@@ -46,6 +46,10 @@ pub struct ConfigState {
     /// The leaf index the next registration takes. Only ever advances: an
     /// erased or slashed membership's index is never reused.
     pub next_index: u64,
+    /// The Zone channel on Bedrock that carries this registry's batches.
+    /// The program never reads it: it is where a reader of the config learns
+    /// which channel the registry belongs to.
+    pub zone_channel_id: [u8; 32],
 }
 
 impl ConfigState {
@@ -67,7 +71,7 @@ impl ConfigState {
 
 /// Borsh layout for a per-member account in the registration program.
 ///
-/// Fixed size: 64 bytes.
+/// Fixed size: 96 bytes.
 #[derive(BorshSerialize, BorshDeserialize, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct MembershipState {
     pub rate_limit: u64,
@@ -79,6 +83,9 @@ pub struct MembershipState {
     /// The membership's leaf in the tree readers rebuild from the events:
     /// the config's `next_index` when it registered.
     pub leaf_index: u64,
+    /// The payer of the `Register`. Only this account may `Extend` or
+    /// `Erase` the membership.
+    pub holder: [u8; 32],
 }
 
 impl MembershipState {
@@ -95,12 +102,13 @@ impl MembershipState {
 /// Offset readers in the host and in `logos-rln-lez-module` assert an account
 /// is exactly this long before trusting a byte offset into it. `ConfigState`
 /// carries no version discriminator, so the length is the only thing that
-/// distinguishes this layout from an older one (160 bytes, with the merkle
-/// program id first).
-pub const CONFIG_STATE_SIZE: usize = 136;
+/// distinguishes this layout from an older one (160 bytes with the merkle
+/// program id first, 136 before the zone channel id).
+pub const CONFIG_STATE_SIZE: usize = 168;
 
-/// Serialized size of [`MembershipState`], in bytes (56 before the leaf index).
-pub const MEMBERSHIP_STATE_SIZE: usize = 64;
+/// Serialized size of [`MembershipState`], in bytes (56 before the leaf
+/// index, 64 before the holder).
+pub const MEMBERSHIP_STATE_SIZE: usize = 96;
 
 #[cfg(test)]
 mod tests {
@@ -119,6 +127,19 @@ mod tests {
             min_rate_limit: 0x1112_1314,
             max_rate_limit: 0x1516_1718,
             next_index: 0x191A_1B1C,
+            zone_channel_id: [0xDD; 32],
+        }
+    }
+
+    fn membership() -> MembershipState {
+        MembershipState {
+            rate_limit: 0x0102,
+            id_commitment: [0xAA; 32],
+            grace_period_start_timestamp_ms: 0x0304,
+            active_duration_sec: 0x05,
+            grace_period_duration_sec: 0x06,
+            leaf_index: 0x0708,
+            holder: [0xAB; 32],
         }
     }
 
@@ -154,6 +175,7 @@ mod tests {
         assert_eq!(u64_at(112), 0x1112_1314, "min_rate_limit @112");
         assert_eq!(u64_at(120), 0x1516_1718, "max_rate_limit @120");
         assert_eq!(u64_at(128), 0x191A_1B1C, "next_index @128");
+        assert_eq!(&b[136..168], &[0xDD; 32], "zone_channel_id @136");
     }
 
     #[test]
@@ -189,15 +211,7 @@ mod tests {
 
     #[test]
     fn membership_state_fields_sit_where_the_offset_readers_look() {
-        let membership = MembershipState {
-            rate_limit: 0x0102,
-            id_commitment: [0xAA; 32],
-            grace_period_start_timestamp_ms: 0x0304,
-            active_duration_sec: 0x05,
-            grace_period_duration_sec: 0x06,
-            leaf_index: 0x0708,
-        };
-        let b = borsh::to_vec(&membership).expect("MembershipState serializes");
+        let b = borsh::to_vec(&membership()).expect("MembershipState serializes");
         assert_eq!(b.len(), MEMBERSHIP_STATE_SIZE);
         assert_eq!(
             u64::from_le_bytes(b[0..8].try_into().unwrap()),
@@ -215,17 +229,15 @@ mod tests {
             0x0708,
             "leaf_index @56"
         );
+        assert_eq!(&b[64..96], &[0xAB; 32], "holder @64");
     }
 
     #[test]
     fn expiry_is_the_end_of_the_grace_period() {
         let membership = MembershipState {
-            rate_limit: 1,
-            id_commitment: [1; 32],
             grace_period_start_timestamp_ms: 10_000,
-            active_duration_sec: 100,
             grace_period_duration_sec: 7,
-            leaf_index: 0,
+            ..membership()
         };
         assert_eq!(membership.expiry_timestamp_ms(), 17_000);
     }
