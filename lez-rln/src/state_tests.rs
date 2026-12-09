@@ -67,10 +67,6 @@ pub(crate) mod fixtures {
         0x95, 0x45,
     ];
 
-    /// The Zone channel every registry here names. The program stores it and
-    /// never reads it.
-    pub const ZONE_CHANNEL_ID: [u8; 32] = [0x2C; 32];
-
     pub const PRICE_PER_UNIT: u128 = 10_000;
     pub const DEFAULT_MAX_TOTAL_RATE_LIMIT: u64 = 1_000_000;
     pub const DEFAULT_MIN_RATE_LIMIT: u64 = 100;
@@ -280,7 +276,6 @@ pub(crate) mod fixtures {
             grace_period_duration_for_new_memberships_sec: grace_period_duration_sec,
             min_rate_limit,
             max_rate_limit,
-            zone_channel_id: ZONE_CHANNEL_ID,
         }
     }
 
@@ -333,8 +328,7 @@ pub(crate) mod fixtures {
         /// chain with no balance, as `run_setup`'s seed leaves it, so a
         /// transaction may declare it without evidence.
         pub treasury_id: AccountId,
-        /// Signs register/extend/erase and pays the price from its native
-        /// balance: the holder of every membership `register` creates.
+        /// Signs register/extend and pays the price from its native balance.
         pub payer_id: AccountId,
         pub payer_key: TestSigner,
         /// Chain time: the timestamp of the block every transaction is
@@ -522,47 +516,8 @@ pub(crate) mod fixtures {
         }
     }
 
-    /// `msg` sent to the membership of `id_commitment`, which reaches the
-    /// config, signed by `signers`. Each signer declares its native balance:
-    /// the actor an account signs with, so the root call holds the grant
-    /// over it, as the host's mention of a signing account's balance does.
-    fn membership_tx(
-        state: &V03State,
-        tree_id: &[u8; 32],
-        id_commitment: &[u8; 32],
-        msg: Message,
-        signers: &[&TestSigner],
-    ) -> PublicTransaction {
-        let mut actors = vec![
-            membership_actor(tree_id, id_commitment),
-            config_actor(tree_id),
-        ];
-        actors.extend(
-            signers
-                .iter()
-                .map(|key| Actor::native_balance(key.account_id())),
-        );
-        public_tx(
-            state,
-            membership_actor(tree_id, id_commitment),
-            actors,
-            Vec::new(),
-            msg,
-            signers,
-        )
-    }
-
     /// Slash needs no signer: the identity secret is the authorization.
     pub fn slash_tx(state: &V03State, msg: Message) -> PublicTransaction {
-        slash_tx_signed_by(state, &[], msg)
-    }
-
-    /// A `Slash` signed by `signers`, none of whom the program asks for.
-    pub fn slash_tx_signed_by(
-        state: &V03State,
-        signers: &[&TestSigner],
-        msg: Message,
-    ) -> PublicTransaction {
         let Message::Slash {
             tree_id,
             id_commitment,
@@ -571,7 +526,17 @@ pub(crate) mod fixtures {
         else {
             panic!("not a Slash message");
         };
-        membership_tx(state, &tree_id, &id_commitment, msg, signers)
+        public_tx(
+            state,
+            membership_actor(&tree_id, &id_commitment),
+            vec![
+                membership_actor(&tree_id, &id_commitment),
+                config_actor(&tree_id),
+            ],
+            Vec::new(),
+            msg,
+            &[],
+        )
     }
 
     pub fn extend_msg(setup: &TestSetup, payer: &AccountId, id_commitment: [u8; 32]) -> Message {
@@ -617,9 +582,7 @@ pub(crate) mod fixtures {
         }
     }
 
-    /// Erasing is the holder's: `signers` sign, and the program looks for
-    /// the grant over the holder's native balance among theirs.
-    pub fn erase_tx(state: &V03State, signers: &[&TestSigner], msg: Message) -> PublicTransaction {
+    pub fn erase_tx(state: &V03State, msg: Message) -> PublicTransaction {
         let Message::Erase {
             tree_id,
             id_commitment,
@@ -628,15 +591,23 @@ pub(crate) mod fixtures {
         else {
             panic!("not an Erase message");
         };
-        membership_tx(state, &tree_id, &id_commitment, msg, signers)
+        public_tx(
+            state,
+            membership_actor(&tree_id, &id_commitment),
+            vec![
+                membership_actor(&tree_id, &id_commitment),
+                config_actor(&tree_id),
+            ],
+            Vec::new(),
+            msg,
+            &[],
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use nssa::{
-        AccountId, Actor, PublicTransaction, V03State, error::LeeError, test_utils::TestSigner,
-    };
+    use nssa::{AccountId, Actor, PublicTransaction, V03State, error::LeeError};
     use rand_chacha::ChaCha20Rng;
     use rln::prelude::{Fr, Hasher, IdentityKeys, PoseidonHash, RLNWitnessInput, hash_to_field_le};
     use rln_layouts::{
@@ -656,8 +627,7 @@ mod tests {
             CONFIG_OFFSET_MAX_TOTAL_RATE_LIMIT, CONFIG_OFFSET_MIN_RATE_LIMIT,
             CONFIG_OFFSET_NEXT_INDEX, CONFIG_OFFSET_PRICE_PER_UNIT,
             CONFIG_OFFSET_TOTAL_REGISTRATIONS, CONFIG_OFFSET_TREASURY_ACCOUNT_ID,
-            CONFIG_OFFSET_TREE_ID, CONFIG_OFFSET_ZONE_CHANNEL_ID, CONFIG_SIZE,
-            MEMBERSHIP_OFFSET_HOLDER, MEMBERSHIP_SIZE, client::registration_leaf,
+            CONFIG_OFFSET_TREE_ID, CONFIG_SIZE, MEMBERSHIP_SIZE, client::registration_leaf,
             derive_config_account, derive_membership_account,
         },
         zone::{Change, MembershipSet, MerkleProof, for_registry, proof_to_circuit},
@@ -843,46 +813,6 @@ mod tests {
         assert_eq!(u64_at(CONFIG_OFFSET_MIN_RATE_LIMIT), DEFAULT_MIN_RATE_LIMIT);
         assert_eq!(u64_at(CONFIG_OFFSET_MAX_RATE_LIMIT), DEFAULT_MAX_RATE_LIMIT);
         assert_eq!(u64_at(CONFIG_OFFSET_NEXT_INDEX), 0, "no leaf assigned yet");
-        assert_eq!(
-            &data[CONFIG_OFFSET_ZONE_CHANNEL_ID..CONFIG_OFFSET_ZONE_CHANNEL_ID + 32],
-            &ZONE_CHANNEL_ID
-        );
-    }
-
-    /// The channel is the registry's own: two registries of one program each
-    /// keep the one their `Initialize` named.
-    #[test]
-    fn each_registry_stores_its_own_zone_channel() {
-        let (mut state, treasury_id) = bare_state();
-        let (owner_key, owner_id) = owner();
-        let other_label = label_seed("mix");
-        let other_tree = owner_tree_id(owner_id.value(), &other_label);
-        let other_channel = [0x3D; 32];
-        assert_ne!(other_channel, ZONE_CHANNEL_ID);
-
-        let ours = default_initialize(&treasury_id);
-        let theirs = with_field!(
-            with_field!(
-                default_initialize(&treasury_id),
-                Initialize {
-                    tree_label: other_label
-                }
-            ),
-            Initialize {
-                zone_channel_id: other_channel
-            }
-        );
-        for (tree_id, message) in [(TREE_ID, ours), (other_tree, theirs)] {
-            let tx = signed_init_tx(&state, &owner_key, &tree_id, message);
-            state
-                .transition_from_public_transaction(&tx, 1, GENESIS_TIMESTAMP_MS)
-                .expect("Initialize should succeed");
-        }
-        assert_eq!(config(&state).zone_channel_id, ZONE_CHANNEL_ID);
-        assert_eq!(
-            config_of(&state, &other_tree).zone_channel_id,
-            other_channel
-        );
     }
 
     /// Initialize writes the config and changes no member: no event.
@@ -1153,38 +1083,6 @@ mod tests {
         );
     }
 
-    /// The payer of a `Register` is recorded as the membership's holder,
-    /// where an offset reader looks for it.
-    #[test]
-    fn register_records_the_payer_as_the_holder() {
-        let mut setup = setup_or_skip();
-        let (other_key, other_id) = keypair(7);
-        fund_native(&mut setup.state, &other_id, DEFAULT_PAYER_BALANCE);
-        let (idc_a, idc_b) = (valid_field_element(0x0A), valid_field_element(0x0B));
-
-        register(&mut setup, idc_a, 100);
-        let msg_b = with_field!(
-            register_msg(&setup, idc_b, 100),
-            Register {
-                payer: *other_id.value()
-            }
-        );
-        let tx_b = register_tx_to(&setup.state, &other_key, &setup.treasury_id, msg_b);
-        setup
-            .apply(&tx_b)
-            .expect("Register paid by another account");
-
-        for (idc, holder) in [(idc_a, setup.payer_id), (idc_b, other_id)] {
-            let m = membership(&setup.state, &idc).expect("membership");
-            assert_eq!(m.holder, *holder.value());
-            let data = actor_state(&setup.state, membership_actor(&TREE_ID, &idc));
-            assert_eq!(
-                &data[MEMBERSHIP_OFFSET_HOLDER..MEMBERSHIP_OFFSET_HOLDER + 32],
-                holder.value()
-            );
-        }
-    }
-
     /// The config numbers registrations 0, 1, 2…: each membership records
     /// its index and each `Registered` event carries it.
     #[test]
@@ -1266,10 +1164,9 @@ mod tests {
     }
 
     /// The payer signs, but its native actor is declared without authority (a
-    /// wallet mention whose `authorizes` is unset): the root call holds no
-    /// grant over its balance, which is how the program knows the payer
-    /// signed, so the program refuses before any payment is asked for and
-    /// nothing registers.
+    /// wallet mention whose `authorizes` is unset): no grant over its balance
+    /// reaches the native program, so the price is not debited and nothing
+    /// registers.
     #[test]
     fn register_rejects_a_signing_payer_that_does_not_authorize() {
         use nssa::{
@@ -1298,8 +1195,8 @@ mod tests {
         let tx = PublicTransaction::new(message, witness);
         let result = setup.apply(&tx);
         assert!(
-            matches!(result, Err(LeeError::ProgramExecutionFailed(_))),
-            "a payer that does not authorize must be refused by the guest, got {result:?}"
+            format!("{result:?}").contains("UnauthorizedSender"),
+            "a payer that does not authorize must not be debited, got {result:?}"
         );
         assert_eq!(native_balance(&setup.state, &payer), DEFAULT_PAYER_BALANCE);
         assert!(membership(&setup.state, &id_commitment).is_none());
@@ -1641,32 +1538,6 @@ mod tests {
         );
     }
 
-    /// Slash is the one action that is not the holder's: an account that is
-    /// not the holder signs, the holder does not, and the secret is enough.
-    #[test]
-    fn slash_by_a_third_party_needs_no_signature_of_the_holder() {
-        let mut setup = setup_or_skip();
-        let (secret, idc) = registered_slashable(&mut setup, 0x42);
-        let (third_key, third_id) = keypair(5);
-        fund_native(&mut setup.state, &third_id, DEFAULT_PAYER_BALANCE);
-        assert_ne!(
-            membership(&setup.state, &idc).unwrap().holder,
-            *third_id.value()
-        );
-
-        let tx = slash_tx_signed_by(&setup.state, &[&third_key], slash_msg(secret, idc));
-        let events = setup.apply(&tx).expect("a third party's slash");
-        assert_eq!(
-            events,
-            vec![RlnEvent::Slashed(Slashed {
-                tree_id: TREE_ID,
-                id_commitment: idc,
-            })]
-        );
-        assert!(membership(&setup.state, &idc).is_none());
-        assert_eq!(config(&setup.state).total_registrations, 0);
-    }
-
     #[test]
     fn test_slash_decrements_total_registrations() {
         let mut setup = setup_or_skip();
@@ -1764,7 +1635,7 @@ mod tests {
         register(&mut setup, idc_b, 100);
         slash(&mut setup, secret_a, idc_a).expect("slash A");
         setup.now_ms = GENESIS_TIMESTAMP_MS + ACTIVE_MS + GRACE_MS + 1;
-        let tx = erase_tx(&setup.state, &[&setup.payer_key], erase_msg(&setup, idc_b));
+        let tx = erase_tx(&setup.state, erase_msg(&setup, idc_b));
         setup.apply(&tx).expect("erase B");
         assert_eq!(config(&setup.state).total_registrations, 0);
         assert_eq!(config(&setup.state).next_index, 2);
@@ -1942,8 +1813,8 @@ mod tests {
         assert_register_refused(&mut setup, &tx, &idc, "an unadmitted treasury");
     }
 
-    /// The payer is named but does not sign: it would be debited, and made
-    /// the holder of a membership it never asked for. The program refuses.
+    /// The payer is named but does not sign: its native actor is not
+    /// authorized to be debited.
     #[test]
     fn register_rejects_an_unauthorized_payer() {
         let mut setup = setup_or_skip();
@@ -1960,7 +1831,7 @@ mod tests {
         );
         assert!(
             setup.apply(&tx).is_err(),
-            "a payer that did not sign must be neither debited nor made a holder"
+            "a payer that did not sign must not be debited"
         );
         assert_eq!(
             native_balance(&setup.state, &setup.payer_id),
@@ -2128,10 +1999,7 @@ mod tests {
             ),
         );
         setup.now_ms = GENESIS_TIMESTAMP_MS + ACTIVE_MS + GRACE_MS + 1;
-        let erase_cost = whole_tx_cycles(
-            &setup,
-            &erase_tx(&setup.state, &[&setup.payer_key], erase_msg(&setup, idc)),
-        );
+        let erase_cost = whole_tx_cycles(&setup, &erase_tx(&setup.state, erase_msg(&setup, idc)));
         for (what, used) in [
             ("register", register_cost),
             ("slash", slash_cost),
@@ -2367,7 +2235,7 @@ mod tests {
 
         // Erasing C on chain changes nothing more for the reader.
         setup.now_ms = c_expiry + 1;
-        let tx = erase_tx(&setup.state, &[&setup.payer_key], erase_msg(&setup, idc_c));
+        let tx = erase_tx(&setup.state, erase_msg(&setup, idc_c));
         let events = setup.apply(&tx).expect("erase C");
         assert_eq!(
             events,
@@ -2393,7 +2261,7 @@ mod tests {
     }
 
     fn erase(setup: &mut TestSetup, idc: [u8; 32]) -> Result<Vec<RlnEvent>, LeeError> {
-        let tx = erase_tx(&setup.state, &[&setup.payer_key], erase_msg(setup, idc));
+        let tx = erase_tx(&setup.state, erase_msg(setup, idc));
         setup.apply(&tx)
     }
 
@@ -2508,67 +2376,43 @@ mod tests {
         assert!(extend(&mut setup, idc).is_err());
     }
 
-    /// SECURITY (rate-limit pinning): renewal is the holder's and it is
-    /// priced. The holder pays the registration price again, so keeping a
-    /// membership alive is never free.
+    /// SECURITY (rate-limit pinning): extend does not check who pays — a
+    /// membership records no owner — but it charges the registration price,
+    /// so keeping an abandoned membership alive is not free.
     #[test]
-    fn extend_by_the_holder_is_charged_the_registration_price() {
+    fn test_extend_by_a_third_party_is_allowed_but_charged() {
         let (mut setup, idc) = registered_at_genesis(0xA5);
+        let (third_key, third_id) = keypair(5);
+        fund_native(&mut setup.state, &third_id, DEFAULT_PAYER_BALANCE);
         setup.now_ms = GENESIS_TIMESTAMP_MS + ACTIVE_MS + 1;
 
         let treasury_before = native_balance(&setup.state, &setup.treasury_id);
-        let holder_before = native_balance(&setup.state, &setup.payer_id);
-        extend(&mut setup, idc).expect("the holder renews");
+        let owner_before = native_balance(&setup.state, &setup.payer_id);
+        let msg = extend_msg(&setup, &third_id, idc);
+        let tx = extend_tx(&setup, &third_key, msg);
+        setup.apply(&tx).expect("a paying third party may renew");
 
         let price = u128::from(EXP_RATE_LIMIT) * PRICE_PER_UNIT;
         assert!(price > 0, "a zero-priced renewal would restore the grief");
         assert_eq!(
-            native_balance(&setup.state, &setup.payer_id),
-            holder_before - price
+            native_balance(&setup.state, &third_id),
+            DEFAULT_PAYER_BALANCE - price
         );
         assert_eq!(
             native_balance(&setup.state, &setup.treasury_id) - treasury_before,
             price
         );
+        assert_eq!(
+            native_balance(&setup.state, &setup.payer_id),
+            owner_before,
+            "owner untouched"
+        );
     }
 
-    /// SECURITY (renewal is the holder's): an account that is not the holder
-    /// signs, names itself the payer and can afford the price. The program
-    /// refuses: nobody but the holder decides how long a membership lives.
-    #[test]
-    fn extend_by_an_account_that_is_not_the_holder_is_refused() {
-        let (mut setup, idc) = registered_at_genesis(0xA5);
-        let (third_key, third_id) = keypair(5);
-        fund_native(&mut setup.state, &third_id, DEFAULT_PAYER_BALANCE);
-        setup.now_ms = GENESIS_TIMESTAMP_MS + ACTIVE_MS + 1;
-        let before = membership(&setup.state, &idc).unwrap();
-        assert_eq!(before.holder, *setup.payer_id.value());
-        let treasury_before = native_balance(&setup.state, &setup.treasury_id);
-        let events_before = setup.events.len();
-
-        let msg = extend_msg(&setup, &third_id, idc);
-        let tx = extend_tx(&setup, &third_key, msg);
-        let result = setup.apply(&tx);
-        assert!(
-            matches!(result, Err(LeeError::ProgramExecutionFailed(_))),
-            "a renewal paid by another account must fail in the guest, got {result:?}"
-        );
-        assert_eq!(membership(&setup.state, &idc), Some(before), "not renewed");
-        assert_eq!(
-            native_balance(&setup.state, &third_id),
-            DEFAULT_PAYER_BALANCE
-        );
-        assert_eq!(
-            native_balance(&setup.state, &setup.treasury_id),
-            treasury_before
-        );
-        assert_eq!(setup.events.len(), events_before, "no event");
-    }
-
-    /// SECURITY (renewal is the holder's): naming the holder as the payer is
-    /// not enough, the holder must have signed. The grant over its native
-    /// balance exists only if it did, and without it the program refuses: a
-    /// renewal signed by another account moves nothing.
+    /// SECURITY (renewal is priced): the price moves from the account the
+    /// message names as payer, and only its own signature authorizes that
+    /// debit: the grant over its native balance exists only if it signed. A
+    /// renewal naming a payer who did not sign is refused and nothing moves.
     #[test]
     fn extend_rejects_an_unauthorized_payer() {
         let (mut setup, idc) = registered_at_genesis(0xA8);
@@ -2662,45 +2506,6 @@ mod tests {
         let set = reader(&setup);
         assert!(!set.member(&idc).unwrap().live);
         assert_eq!(set.root(), dense_root(&[]));
-    }
-
-    /// SECURITY (erasing is the holder's): an expired membership is still
-    /// its holder's to close. An Erase signed by another account, or by
-    /// nobody, is refused and changes nothing; the holder's then succeeds.
-    #[test]
-    fn erase_by_an_account_that_is_not_the_holder_is_refused() {
-        let (mut setup, idc) = registered_at_genesis(0xAB);
-        let (other_key, other_id) = keypair(7);
-        fund_native(&mut setup.state, &other_id, DEFAULT_PAYER_BALANCE);
-        setup.now_ms = GENESIS_TIMESTAMP_MS + ACTIVE_MS + GRACE_MS + 1;
-        let before = membership(&setup.state, &idc);
-        assert_eq!(
-            before.as_ref().map(|m| m.holder),
-            Some(*setup.payer_id.value())
-        );
-        let config_before = config_bytes(&setup.state);
-        let events_before = setup.events.len();
-
-        let cases: [(&str, Vec<&TestSigner>); 2] =
-            [("another account", vec![&other_key]), ("nobody", vec![])];
-        for (what, signers) in cases {
-            let tx = erase_tx(&setup.state, &signers, erase_msg(&setup, idc));
-            let result = setup.apply(&tx);
-            assert!(
-                matches!(result, Err(LeeError::ProgramExecutionFailed(_))),
-                "an Erase signed by {what} must fail in the guest, got {result:?}"
-            );
-            assert_eq!(membership(&setup.state, &idc), before, "{what}: not erased");
-            assert_eq!(
-                config_bytes(&setup.state),
-                config_before,
-                "{what}: config untouched"
-            );
-        }
-        assert_eq!(setup.events.len(), events_before, "no event");
-
-        erase(&mut setup, idc).expect("the holder's erase");
-        assert!(membership(&setup.state, &idc).is_none());
     }
 
     #[test]

@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 
 use super::{
     ProgramIds,
-    client::{RegistryParams, parse_zone_channel_id, tree_label},
+    client::{RegistryParams, tree_label},
     deploy_keys::{DeployKeys, ProgramRole, account_of},
     derive_config_account,
     program_ids::hex_id,
@@ -50,35 +50,32 @@ pub struct RegistrySpec {
 }
 
 impl RegistrySpec {
-    /// `<label>` or `<label>:<min rate>:<max rate>`, each with an optional
-    /// last part `:<zone channel id>` (64 hex characters); whatever is not
-    /// given is `defaults`'.
+    /// `<label>` or `<label>:<min rate>:<max rate>`; whatever is not given is
+    /// `defaults`'.
     pub fn parse(raw: &str, defaults: RegistryParams) -> Result<Self, String> {
         let parts: Vec<&str> = raw.split(':').collect();
-        let (label, bounds, zone_channel) = match parts.as_slice() {
-            [label] => (*label, None, None),
-            [label, zone_channel] => (*label, None, Some(*zone_channel)),
-            [label, min, max] => (*label, Some((*min, *max)), None),
-            [label, min, max, zone_channel] => (*label, Some((*min, *max)), Some(*zone_channel)),
+        let (label, params) = match parts.as_slice() {
+            [label] => (*label, defaults),
+            [label, min, max] => {
+                let rate = |what: &str, raw: &str| {
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("{what} rate limit of {label:?} is not a number"))
+                };
+                (
+                    *label,
+                    RegistryParams {
+                        min_rate_limit: rate("min", min)?,
+                        max_rate_limit: rate("max", max)?,
+                        ..defaults
+                    },
+                )
+            }
             _ => {
                 return Err(format!(
-                    "expected <label>[:<min>:<max>][:<zone channel id>], got {raw:?}"
+                    "expected <label> or <label>:<min>:<max>, got {raw:?}"
                 ));
             }
         };
-        let mut params = defaults;
-        if let Some((min, max)) = bounds {
-            let rate = |what: &str, raw: &str| {
-                raw.parse::<u64>()
-                    .map_err(|_| format!("{what} rate limit of {label:?} is not a number"))
-            };
-            params.min_rate_limit = rate("min", min)?;
-            params.max_rate_limit = rate("max", max)?;
-        }
-        if let Some(zone_channel) = zone_channel {
-            params.zone_channel_id =
-                parse_zone_channel_id(zone_channel).map_err(|e| format!("{label:?}: {e}"))?;
-        }
         if label.is_empty() {
             return Err(format!("a registry needs a label, got {raw:?}"));
         }
@@ -199,7 +196,6 @@ impl DeploymentPlan {
                 "grace_period_duration_secs": registry.params.grace_period_duration_sec,
                 "min_rate_limit": registry.params.min_rate_limit,
                 "max_rate_limit": registry.params.max_rate_limit,
-                "zone_channel_id": hex::encode(registry.params.zone_channel_id),
             })).collect::<Vec<_>>(),
         })
     }
@@ -253,18 +249,6 @@ pub fn specs_of(plan: &Value) -> Result<(String, Vec<RegistrySpec>), String> {
                 grace_period_duration_sec: seconds("grace_period_duration_secs")?,
                 min_rate_limit: number("min_rate_limit")?,
                 max_rate_limit: number("max_rate_limit")?,
-                zone_channel_id: registry
-                    .get("zone_channel_id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        format!(
-                            "{label:?} has no string `zone_channel_id`: the plan was made before \
-                             a registry named its Zone channel, make it again"
-                        )
-                    })
-                    .and_then(|raw| {
-                        parse_zone_channel_id(raw).map_err(|e| format!("{label:?}: {e}"))
-                    })?,
             },
         });
     }
@@ -335,11 +319,6 @@ pub fn config_differences(registry: &PlannedRegistry, config: &ConfigState) -> V
         AccountId::new(config.treasury_account_id).to_string(),
     );
     check(
-        "zone_channel_id",
-        hex::encode(registry.params.zone_channel_id),
-        hex::encode(config.zone_channel_id),
-    );
-    check(
         "parameters",
         format!("{:?}", registry.params),
         format!("{:?}", RegistryParams::of(config)),
@@ -359,7 +338,6 @@ pub fn image_mismatch(plan: &Value, key: &str, local: &ProgramId) -> Option<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rln::client::NO_ZONE_CHANNEL_ID;
 
     fn keys() -> DeployKeys {
         DeployKeys::new([7u8; 32], "testnet").unwrap()
@@ -373,23 +351,13 @@ mod tests {
             grace_period_duration_sec: 604_800,
             min_rate_limit: 100,
             max_rate_limit: 600,
-            zone_channel_id: NO_ZONE_CHANNEL_ID,
         }
     }
 
-    const RELAY_CHANNEL: [u8; 32] = [0xC1; 32];
-    const MIX_CHANNEL: [u8; 32] = [0xC2; 32];
-
-    /// Two registries, each naming a Zone channel of its own.
     fn specs() -> Vec<RegistrySpec> {
         vec![
-            RegistrySpec::parse(&format!("relay:{}", hex::encode(RELAY_CHANNEL)), defaults())
-                .unwrap(),
-            RegistrySpec::parse(
-                &format!("mix:20:100:{}", hex::encode(MIX_CHANNEL)),
-                defaults(),
-            )
-            .unwrap(),
+            RegistrySpec::parse("relay", defaults()).unwrap(),
+            RegistrySpec::parse("mix:20:100", defaults()).unwrap(),
         ]
     }
 
@@ -447,36 +415,6 @@ mod tests {
             (mix.params.min_rate_limit, mix.params.max_rate_limit),
             (20, 100)
         );
-        assert_eq!(relay.params.zone_channel_id, RELAY_CHANNEL);
-        assert_eq!(mix.params.zone_channel_id, MIX_CHANNEL);
-    }
-
-    /// A registry that gives no Zone channel takes the default one, and the
-    /// channel is part of no id.
-    #[test]
-    fn the_zone_channel_defaults_and_changes_no_id() {
-        let shared = RegistryParams {
-            zone_channel_id: [0xC0; 32],
-            ..defaults()
-        };
-        for raw in ["relay", "relay:100:600"] {
-            let spec = RegistrySpec::parse(raw, shared).unwrap();
-            assert_eq!(spec.params.zone_channel_id, [0xC0; 32], "{raw:?}");
-        }
-
-        let bare = vec![
-            RegistrySpec::parse("relay", defaults()).unwrap(),
-            RegistrySpec::parse("mix:20:100", defaults()).unwrap(),
-        ];
-        let without = DeploymentPlan::derive(&keys(), &bare).unwrap();
-        let with = DeploymentPlan::derive(&keys(), &specs()).unwrap();
-        assert_eq!(without.programs, with.programs);
-        for (a, b) in without.registries.iter().zip(&with.registries) {
-            assert_eq!(a.params.zone_channel_id, NO_ZONE_CHANNEL_ID);
-            assert_eq!(a.tree_id, b.tree_id);
-            assert_eq!(a.config_account, b.config_account);
-            assert_eq!(a.treasury_account, b.treasury_account);
-        }
     }
 
     #[test]
@@ -514,45 +452,6 @@ mod tests {
         assert_eq!(
             image_mismatch(&derived, "registration_image_id", &[3u32; 8]),
             None
-        );
-        assert_eq!(
-            file["registries"][1]["zone_channel_id"],
-            json!(hex::encode(MIX_CHANNEL))
-        );
-    }
-
-    /// A plan file from before a registry named its Zone channel says
-    /// nothing about one. `Initialize` writes the channel for good, so the
-    /// file is refused instead of being read as "no channel".
-    #[test]
-    fn a_plan_file_without_a_zone_channel_is_refused() {
-        let mut file = DeploymentPlan::derive(&keys(), &specs())
-            .unwrap()
-            .to_json(None);
-        file["registries"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("zone_channel_id");
-        let err = specs_of(&file).unwrap_err();
-        assert!(err.contains("zone_channel_id"), "{err}");
-
-        file["registries"][0]["zone_channel_id"] = json!("c1c1");
-        assert!(specs_of(&file).is_err());
-    }
-
-    /// The file's channel is held to the one the plan derives, like every
-    /// other parameter.
-    #[test]
-    fn a_plan_file_naming_another_zone_channel_is_told_apart() {
-        let plan = DeploymentPlan::derive(&keys(), &specs()).unwrap();
-        let mut file = plan.to_json(None);
-        file["registries"][0]["zone_channel_id"] = json!(hex::encode(MIX_CHANNEL));
-        let found = differences(&plan.to_json(None), &file);
-        assert!(
-            found
-                .iter()
-                .any(|line| line.starts_with("registries[0].zone_channel_id:")),
-            "{found:?}"
         );
     }
 
@@ -642,18 +541,16 @@ mod tests {
             min_rate_limit: relay.params.min_rate_limit,
             max_rate_limit: relay.params.max_rate_limit,
             next_index: 3,
-            zone_channel_id: relay.params.zone_channel_id,
         };
         assert_eq!(config_differences(relay, &config), Vec::<String>::new());
 
         let squatted = ConfigState {
             treasury_account_id: [9u8; 32],
             max_rate_limit: relay.params.max_rate_limit + 1,
-            zone_channel_id: MIX_CHANNEL,
             ..config
         };
         let found = config_differences(relay, &squatted);
-        for field in ["treasury_account", "zone_channel_id", "parameters"] {
+        for field in ["treasury_account", "parameters"] {
             assert!(
                 found
                     .iter()
@@ -672,9 +569,6 @@ mod tests {
             "relay:0:600",
             "relay:700:600",
             "relay:a:b",
-            "relay:c1c1",
-            "relay:100:600:c1c1",
-            "relay:100:600:c1:c1",
         ] {
             assert!(RegistrySpec::parse(raw, defaults()).is_err(), "{raw:?}");
         }

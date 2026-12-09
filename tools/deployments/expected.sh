@@ -7,9 +7,6 @@
 # a registry, matched by label; the labels themselves must be the same set. A
 # key the file does not hold is a run's own and is not checked: the payer, the
 # reference, the sequencer. A deployment with no such file is not checked.
-# A registry's `zone_channel_id` is a key like any other: a file that holds it
-# fixes the registry's Zone channel, and a file that does not (every file
-# written before a registry named one) leaves it to the run.
 #
 #   expected_values_file <deployment name>      prints the file's path, or nothing
 #   expected_values_check <tag> <deployment name> <plan json>

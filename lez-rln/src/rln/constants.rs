@@ -27,7 +27,6 @@ pub const CONFIG_OFFSET_GRACE_PERIOD_DURATION: usize = 108;
 pub const CONFIG_OFFSET_MIN_RATE_LIMIT: usize = 112;
 pub const CONFIG_OFFSET_MAX_RATE_LIMIT: usize = 120;
 pub const CONFIG_OFFSET_NEXT_INDEX: usize = 128;
-pub const CONFIG_OFFSET_ZONE_CHANNEL_ID: usize = 136;
 pub const CONFIG_SIZE: usize = rln_layouts::state::CONFIG_STATE_SIZE;
 
 // Layout source of truth: `rln_layouts::MembershipState`. Same caveat as the
@@ -38,7 +37,6 @@ pub const MEMBERSHIP_OFFSET_GRACE_PERIOD_START_TIMESTAMP: usize = 40;
 pub const MEMBERSHIP_OFFSET_ACTIVE_DURATION: usize = 48;
 pub const MEMBERSHIP_OFFSET_GRACE_PERIOD_DURATION: usize = 52;
 pub const MEMBERSHIP_OFFSET_LEAF_INDEX: usize = 56;
-pub const MEMBERSHIP_OFFSET_HOLDER: usize = 64;
 pub const MEMBERSHIP_SIZE: usize = rln_layouts::state::MEMBERSHIP_STATE_SIZE;
 
 #[cfg(test)]
@@ -65,7 +63,6 @@ mod tests {
             min_rate_limit: 0x1415,
             max_rate_limit: 0x1617,
             next_index: 0x1819,
-            zone_channel_id: [0x55; 32],
         };
         let b = borsh::to_vec(&config).expect("ConfigState serializes");
         let u64_at = |off: usize| u64::from_le_bytes(b[off..off + 8].try_into().unwrap());
@@ -96,11 +93,7 @@ mod tests {
         assert_eq!(u64_at(CONFIG_OFFSET_MIN_RATE_LIMIT), 0x1415);
         assert_eq!(u64_at(CONFIG_OFFSET_MAX_RATE_LIMIT), 0x1617);
         assert_eq!(u64_at(CONFIG_OFFSET_NEXT_INDEX), 0x1819);
-        assert_eq!(
-            &b[CONFIG_OFFSET_ZONE_CHANNEL_ID..CONFIG_OFFSET_ZONE_CHANNEL_ID + 32],
-            &[0x55; 32]
-        );
-        assert_eq!(CONFIG_OFFSET_ZONE_CHANNEL_ID + 32, CONFIG_SIZE);
+        assert_eq!(CONFIG_OFFSET_NEXT_INDEX + 8, CONFIG_SIZE);
     }
 
     #[test]
@@ -112,7 +105,6 @@ mod tests {
             active_duration_sec: 0x0506,
             grace_period_duration_sec: 0x0708,
             leaf_index: 0x090A,
-            holder: [0x66; 32],
         };
         let b = borsh::to_vec(&membership).expect("MembershipState serializes");
         let u64_at = |off: usize| u64::from_le_bytes(b[off..off + 8].try_into().unwrap());
@@ -135,10 +127,6 @@ mod tests {
         assert_eq!(u32_at(MEMBERSHIP_OFFSET_ACTIVE_DURATION), 0x0506);
         assert_eq!(u32_at(MEMBERSHIP_OFFSET_GRACE_PERIOD_DURATION), 0x0708);
         assert_eq!(u64_at(MEMBERSHIP_OFFSET_LEAF_INDEX), 0x090A);
-        assert_eq!(
-            &b[MEMBERSHIP_OFFSET_HOLDER..MEMBERSHIP_OFFSET_HOLDER + 32],
-            &[0x66; 32]
-        );
-        assert_eq!(MEMBERSHIP_OFFSET_HOLDER + 32, MEMBERSHIP_SIZE);
+        assert_eq!(MEMBERSHIP_OFFSET_LEAF_INDEX + 8, MEMBERSHIP_SIZE);
     }
 }

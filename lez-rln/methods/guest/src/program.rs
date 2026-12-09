@@ -29,15 +29,6 @@
 //! message carries no grant its sender does not attach. A payment therefore
 //! carries the grant over the payer's native balance from the root call down
 //! to the native program, which debits nothing without it.
-//!
-//! The payer of a `Register` becomes the membership's holder, and `Extend`
-//! and `Erase` are the holder's alone: each must carry the grant over the
-//! holder's native balance, which a root call holds only if the holder
-//! signed. `Slash` is the one exception: whoever holds the secret sends it.
-//!
-//! `Register`, `Extend`, `Erase` and `Slash` are accepted only as the root
-//! call of a transaction (`require_root_call`): a message another program
-//! sends is in no block, so no reader of the blocks would see its change.
 
 use borsh::{BorshDeserialize, BorshSerialize};
 use lee_core::{
@@ -90,29 +81,6 @@ fn require_from(input: &ReceiveInput, actor: Actor, what: &str, who: &str) {
     assert!(
         input.from == Some(actor),
         "{what} may only be sent by {who}"
-    );
-}
-
-/// The message is the root call of its transaction: the transaction itself
-/// submitted it, no actor did. A message another program sends while a
-/// transaction executes (a chained call) is in no block, so a reader of the
-/// blocks would never see the change it made. A message delivered across the
-/// privacy boundary presents a sender too and is refused with the rest: the
-/// handler cannot tell the two apart.
-fn require_root_call(input: &ReceiveInput, what: &str) {
-    assert!(
-        input.from.is_none(),
-        "{what} is accepted only as the root call of a transaction"
-    );
-}
-
-/// `holder` signed the transaction: a root call holds the grant over every
-/// actor the transaction declares a signer, and the holder's native balance
-/// is the actor it signs with (the one its payments are debited from).
-fn require_signed_by_holder(input: &ReceiveInput, holder: [u8; 32], what: &str) {
-    assert!(
-        payer_grant(input, holder).is_some(),
-        "{what} must be signed by the membership's holder"
     );
 }
 
@@ -195,7 +163,6 @@ pub fn handle_message(input: &ReceiveInput, msg: Message) -> Response {
             grace_period_duration_for_new_memberships_sec,
             min_rate_limit,
             max_rate_limit,
-            zone_channel_id,
         } => {
             let Some(owner) = input.from else {
                 // Submitted by the transaction: this is the owner's account,
@@ -218,7 +185,6 @@ pub fn handle_message(input: &ReceiveInput, msg: Message) -> Response {
                             grace_period_duration_for_new_memberships_sec,
                             min_rate_limit,
                             max_rate_limit,
-                            zone_channel_id,
                         },
                     )
                     .with_pda_seeds([PdaSeed::new(seed)]),
@@ -266,7 +232,6 @@ pub fn handle_message(input: &ReceiveInput, msg: Message) -> Response {
                 min_rate_limit,
                 max_rate_limit,
                 next_index: 0,
-                zone_channel_id,
             }))
         }
         Message::Register {
@@ -276,7 +241,6 @@ pub fn handle_message(input: &ReceiveInput, msg: Message) -> Response {
             payer,
             now_ms,
         } => {
-            require_root_call(input, "Register");
             require_receiver(input, config_seed(&tree_id), "config");
             let mut config = decode_config(pre_state);
             validate_field_element(&id_commitment);
@@ -301,9 +265,6 @@ pub fn handle_message(input: &ReceiveInput, msg: Message) -> Response {
                 EXIT_TREE_FULL,
                 "Every leaf index of the registry has been assigned"
             );
-            // The payer becomes the holder, so it must have signed: nobody
-            // is made the holder of a membership it did not ask for.
-            require_signed_by_holder(input, payer, "Register");
             let amount = calculate_payment_amount(rate_limit, config.price_per_unit);
             let leaf_index = config.next_index;
             let membership = MembershipState {
@@ -315,7 +276,6 @@ pub fn handle_message(input: &ReceiveInput, msg: Message) -> Response {
                 active_duration_sec: config.active_duration_for_new_memberships_sec,
                 grace_period_duration_sec: config.grace_period_duration_for_new_memberships_sec,
                 leaf_index,
-                holder: payer,
             };
             let registered = Registered {
                 tree_id,
@@ -377,7 +337,6 @@ pub fn handle_message(input: &ReceiveInput, msg: Message) -> Response {
             id_commitment,
             identity_secret,
         } => {
-            require_root_call(input, "Slash");
             require_receiver(
                 input,
                 membership_seed(&tree_id, &id_commitment),
@@ -415,7 +374,6 @@ pub fn handle_message(input: &ReceiveInput, msg: Message) -> Response {
             id_commitment,
             now_ms,
         } => {
-            require_root_call(input, "Erase");
             require_receiver(
                 input,
                 membership_seed(&tree_id, &id_commitment),
@@ -427,8 +385,6 @@ pub fn handle_message(input: &ReceiveInput, msg: Message) -> Response {
                 membership.id_commitment == id_commitment,
                 "membership id_commitment mismatch"
             );
-            // Nobody but the holder closes a membership.
-            require_signed_by_holder(input, membership.holder, "Erase");
             ensure!(
                 is_expired(
                     membership.grace_period_start_timestamp_ms,
@@ -470,20 +426,18 @@ pub fn handle_message(input: &ReceiveInput, msg: Message) -> Response {
             config.total_registrations = config.total_registrations.saturating_sub(1);
             Response::set_state(encode(&config))
         }
-        // Renewal is the holder's and it is priced. Only the holder may push
-        // its membership's expiry out: anyone else doing so would decide for
-        // the holder how long the membership lives. It costs what
-        // registering the same rate limit costs: `erase` reclaims a rate
+        // Renewal is priced, not permissioned: the membership records no
+        // owner and anyone may pay for anyone's renewal, but it costs what
+        // registering the same rate limit costs. `erase` reclaims a rate
         // limit only once the membership expires, so free renewal would let
-        // a holder keep memberships alive one tx per grace window and pin
-        // `current_total_rate_limit` at its maximum.
+        // any passer-by keep abandoned memberships alive one tx per grace
+        // window and pin `current_total_rate_limit` at its maximum.
         Message::Extend {
             tree_id,
             id_commitment,
             payer,
             now_ms,
         } => {
-            require_root_call(input, "Extend");
             require_receiver(
                 input,
                 membership_seed(&tree_id, &id_commitment),
@@ -497,11 +451,6 @@ pub fn handle_message(input: &ReceiveInput, msg: Message) -> Response {
                 membership.id_commitment == id_commitment,
                 "membership id_commitment mismatch"
             );
-            assert!(
-                membership.holder == payer,
-                "Extend may only be paid by the membership's holder"
-            );
-            require_signed_by_holder(input, membership.holder, "Extend");
             ensure!(
                 is_in_grace_period(
                     membership.grace_period_start_timestamp_ms,
@@ -578,12 +527,7 @@ mod tests {
     const OWNER: [u8; 32] = [0x66; 32];
     const LABEL: [u8; 32] = [0x77; 32];
     const TREASURY: [u8; 32] = [0x33; 32];
-    const ZONE_CHANNEL: [u8; 32] = [0x35; 32];
-    /// The payer of every registration here, and so the holder of every
-    /// membership.
     const PAYER: [u8; 32] = [0x44; 32];
-    /// An account that is neither.
-    const OTHER: [u8; 32] = [0x45; 32];
     const PAYER_BALANCE: u128 = 1_000_000;
     const PRICE: u128 = 10;
     const ACTIVE_SEC: u32 = 100;
@@ -658,13 +602,7 @@ mod tests {
 
     /// The native balance of an account that is not the payer.
     fn other_balance() -> Actor {
-        Actor::native_balance(AccountId::new(OTHER))
-    }
-
-    /// `input`, a root call of a transaction `OTHER` signed and the payer
-    /// did not.
-    fn signed_by_another(input: ReceiveInput) -> ReceiveInput {
-        holding(input, [other_balance()])
+        Actor::native_balance(AccountId::new([0x45; 32]))
     }
 
     /// `input`, a root call of a transaction the payer signed beside another
@@ -694,7 +632,6 @@ mod tests {
             min_rate_limit: MIN_RATE,
             max_rate_limit: MAX_RATE,
             next_index: NEXT_INDEX,
-            zone_channel_id: ZONE_CHANNEL,
         }
     }
 
@@ -706,7 +643,6 @@ mod tests {
             active_duration_sec: ACTIVE_SEC,
             grace_period_duration_sec: GRACE_SEC,
             leaf_index: NEXT_INDEX,
-            holder: PAYER,
         }
     }
 
@@ -780,7 +716,6 @@ mod tests {
             grace_period_duration_for_new_memberships_sec: GRACE_SEC,
             min_rate_limit,
             max_rate_limit,
-            zone_channel_id: ZONE_CHANNEL,
         }
     }
 
@@ -1000,40 +935,22 @@ mod tests {
         );
     }
 
-    /// The payer becomes the holder.
+    /// Another account signed and the message names `PAYER`: the config
+    /// holds no grant over the payer's balance, attaches none, and the native
+    /// program refuses the debit.
     #[test]
-    fn register_records_the_payer_as_the_holder() {
-        let response = handle_message(
-            &paying(receive(config_actor(), None, &config_state())),
-            register(RATE),
+    fn register_for_a_payer_that_did_not_sign_is_refused_by_the_native_program() {
+        let config = holding(
+            receive(config_actor(), None, &config_state()),
+            [other_balance()],
         );
-        let init = Message::try_from_slice(&response.sync_messages[1].message)
-            .expect("decode InitMembership");
-        let Message::InitMembership { state, .. } = init else {
-            panic!("the second message initializes the membership");
-        };
-        assert_eq!(state.holder, PAYER);
-    }
-
-    /// Another account signed and the message names `PAYER`: the payer would
-    /// become the holder of a membership it never asked for.
-    #[test]
-    #[should_panic(expected = "Register must be signed by the membership's holder")]
-    fn register_refuses_a_payer_that_did_not_sign() {
-        let _ = handle_message(
-            &signed_by_another(receive(config_actor(), None, &config_state())),
-            register(RATE),
-        );
-    }
-
-    /// A message another program sends is in no block: no reader would see
-    /// the registration.
-    #[test]
-    #[should_panic(expected = "Register is accepted only as the root call of a transaction")]
-    fn register_refuses_a_chained_call() {
-        let _ = handle_message(
-            &paying(receive(config_actor(), Some(stranger()), &config_state())),
-            register(RATE),
+        let payment = &handle_message(&config, register(RATE)).sync_messages[0];
+        assert!(payment.grants.is_empty());
+        assert_eq!(
+            settle(&config, payment),
+            Err(TransferError::UnauthorizedSender {
+                account_id: AccountId::new(PAYER)
+            })
         );
     }
 
@@ -1042,10 +959,7 @@ mod tests {
         let mut roomy = config_state();
         roomy.current_total_rate_limit = 0;
         for rate in [MIN_RATE, MAX_RATE] {
-            let response = handle_message(
-                &paying(receive(config_actor(), None, &roomy)),
-                register(rate),
-            );
+            let response = handle_message(&receive(config_actor(), None, &roomy), register(rate));
             let mut expected = roomy.clone();
             expected.total_registrations += 1;
             expected.current_total_rate_limit += rate;
@@ -1061,10 +975,7 @@ mod tests {
             next_index: LEAF_CAPACITY - 1,
             ..config_state()
         };
-        let response = handle_message(
-            &paying(receive(config_actor(), None, &last)),
-            register(RATE),
-        );
+        let response = handle_message(&receive(config_actor(), None, &last), register(RATE));
         let Some(RlnEvent::Registered(registered)) = events(&response).pop() else {
             panic!("a registration emits Registered");
         };
@@ -1289,33 +1200,6 @@ mod tests {
         );
     }
 
-    /// A slash needs nobody's signature in particular, but it is still a
-    /// root call: chained, no reader would see the leaf go.
-    #[test]
-    #[should_panic(expected = "Slash is accepted only as the root call of a transaction")]
-    fn slash_refuses_a_chained_call() {
-        let (msg, idc) = slash();
-        let _ = handle_message(
-            &receive(
-                membership_actor(&idc),
-                Some(stranger()),
-                &member_with(idc, 7),
-            ),
-            msg,
-        );
-    }
-
-    /// The holder is not asked: a slash signed by anyone else goes through.
-    #[test]
-    fn slash_needs_no_signature_of_the_holder() {
-        let (msg, idc) = slash();
-        let response = handle_message(
-            &signed_by_another(receive(membership_actor(&idc), None, &member_with(idc, 7))),
-            msg,
-        );
-        assert_eq!(post_state(&response), Vec::<u8>::new());
-    }
-
     #[test]
     fn release_uncounts_and_keeps_the_next_index() {
         let idc = commitment();
@@ -1436,50 +1320,18 @@ mod tests {
         );
     }
 
-    /// The holder did not sign: somebody else is trying to push the
-    /// membership's expiry out in the holder's name.
     #[test]
-    #[should_panic(expected = "Extend must be signed by the membership's holder")]
-    fn extend_refuses_a_holder_that_did_not_sign() {
-        let _ = handle_message(
-            &signed_by_another(receive(
-                membership_actor(&commitment()),
-                None,
-                &membership_state(NOW_MS - 10),
-            )),
-            extend(NOW_MS),
+    fn extend_for_a_payer_that_did_not_sign_is_refused_by_the_native_program() {
+        let membership = receive(
+            membership_actor(&commitment()),
+            None,
+            &membership_state(NOW_MS - 10),
         );
-    }
-
-    /// Another account signs and offers to pay: renewal is the holder's.
-    #[test]
-    #[should_panic(expected = "Extend may only be paid by the membership's holder")]
-    fn extend_refuses_a_payer_that_is_not_the_holder() {
-        let _ = handle_message(
-            &signed_by_another(receive(
-                membership_actor(&commitment()),
-                None,
-                &membership_state(NOW_MS - 10),
-            )),
-            Message::Extend {
-                tree_id: TREE_ID,
-                id_commitment: commitment(),
-                payer: OTHER,
-                now_ms: NOW_MS,
-            },
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "Extend is accepted only as the root call of a transaction")]
-    fn extend_refuses_a_chained_call() {
-        let _ = handle_message(
-            &paying(receive(
-                membership_actor(&commitment()),
-                Some(stranger()),
-                &membership_state(NOW_MS - 10),
-            )),
-            extend(NOW_MS),
+        assert_eq!(
+            extend_and_settle(&membership),
+            Err(TransferError::UnauthorizedSender {
+                account_id: AccountId::new(PAYER)
+            })
         );
     }
 
@@ -1487,11 +1339,11 @@ mod tests {
     #[should_panic(expected = "exit 17: CannotExtendNonGracePeriodMembership")]
     fn extend_refuses_outside_the_grace_period() {
         let _ = handle_message(
-            &paying(receive(
+            &receive(
                 membership_actor(&commitment()),
                 None,
                 &membership_state(NOW_MS + 1),
-            )),
+            ),
             extend(NOW_MS),
         );
     }
@@ -1556,11 +1408,11 @@ mod tests {
     fn erase_after_expiry_clears_releases_and_emits() {
         let grace_start = NOW_MS - secs_to_millis(GRACE_SEC);
         let response = handle_message(
-            &paying(receive(
+            &receive(
                 membership_actor(&commitment()),
                 None,
                 &membership_state(grace_start),
-            )),
+            ),
             erase(NOW_MS),
         );
         assert_eq!(post_state(&response), Vec::<u8>::new());
@@ -1583,56 +1435,11 @@ mod tests {
     fn erase_refuses_an_unexpired_membership() {
         let grace_start = NOW_MS - secs_to_millis(GRACE_SEC) + 1;
         let _ = handle_message(
-            &paying(receive(
-                membership_actor(&commitment()),
-                None,
-                &membership_state(grace_start),
-            )),
-            erase(NOW_MS),
-        );
-    }
-
-    /// Anyone else closing the membership would decide for the holder when
-    /// it ends.
-    #[test]
-    #[should_panic(expected = "Erase must be signed by the membership's holder")]
-    fn erase_refuses_a_signer_that_is_not_the_holder() {
-        let grace_start = NOW_MS - secs_to_millis(GRACE_SEC);
-        let _ = handle_message(
-            &signed_by_another(receive(
-                membership_actor(&commitment()),
-                None,
-                &membership_state(grace_start),
-            )),
-            erase(NOW_MS),
-        );
-    }
-
-    /// A transaction nobody the membership knows signed.
-    #[test]
-    #[should_panic(expected = "Erase must be signed by the membership's holder")]
-    fn erase_refuses_an_unsigned_root_call() {
-        let grace_start = NOW_MS - secs_to_millis(GRACE_SEC);
-        let _ = handle_message(
             &receive(
                 membership_actor(&commitment()),
                 None,
                 &membership_state(grace_start),
             ),
-            erase(NOW_MS),
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "Erase is accepted only as the root call of a transaction")]
-    fn erase_refuses_a_chained_call() {
-        let grace_start = NOW_MS - secs_to_millis(GRACE_SEC);
-        let _ = handle_message(
-            &paying(receive(
-                membership_actor(&commitment()),
-                Some(stranger()),
-                &membership_state(grace_start),
-            )),
             erase(NOW_MS),
         );
     }

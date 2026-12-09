@@ -3,18 +3,9 @@
 # FEATURE: deployment-profile tooling — the planned (deterministic) entry point.
 #
 #   bash plan.sh --secret-file <file> --name <deployment> --reference <network> \
-#                --sequencer <url> \
-#                --registry <label>[:<min rate>:<max rate>][:<zone channel id>] \
+#                --sequencer <url> --registry <label>[:<min rate>:<max rate>] \
 #                [--registry ...] [--payer-key-file <file>] [--outdir <dir>]
 #   bash plan.sh --env-file <file> --name ... (in place of the two key files)
-#
-# Each registry names the Zone channel on Bedrock that carries its batches: the
-# channel id, 64 hex characters, as the last part of its --registry. Two
-# registries of one deployment take two --registry arguments, each with its
-# own id (or the same one, if one channel carries both). A registry that gives
-# none takes LEZ_RLN_ZONE_CHANNEL_ID_HEX from the environment, and with that
-# unset names no channel (all zeros), which plan_deployment says on stderr.
-# Initialize writes the id into the config for the registry's life.
 #
 # The ids are a function of three things: the deployment secret (a file of 64
 # hex characters, `openssl rand -hex 32`), the deployment's name, and each
@@ -40,18 +31,17 @@
 #
 # A planned descriptor has the fields of a deployed one plus
 # `"planned": true`, `registry_id` (logos:<reference>:<64 hex>, what a network
-# preset names), `owner_account`, `tree_label` and `zone_channel_id`.
-# Everything written is public: account ids, initial keys and channel ids.
-# The secret never leaves its file.
+# preset names), `owner_account` and `tree_label`. Everything written is
+# public: account ids and initial keys. The secret never leaves its file.
 #
 # What a plan fixes, and what it does not:
 #   - The program id, tree ids and config accounts are fixed. Nobody else can
 #     deploy at that program account (the header key comes from the secret)
 #     or initialize those registries (the registration program takes the tree
 #     id from the account that signed Initialize).
-#   - The registry parameters (rate bounds, durations, price, treasury, Zone
-#     channel id) are recorded here and deploy.sh initializes with them; the
-#     ids do not depend on them.
+#   - The registry parameters (rate bounds, durations, price, treasury) are
+#     recorded here and deploy.sh initializes with them; the ids do not
+#     depend on them.
 #   - The code is not part of any id. plan.json records the image id of the
 #     guest binary present when it was made, and deploy.sh refuses another.
 #     RLN 0.5 deploys one program, the registration program; there is no
@@ -68,7 +58,7 @@
 # under every name, so do not fund it on two chains.
 set -euo pipefail
 
-usage(){ echo "usage: plan.sh (--secret-file <file> [--payer-key-file <file>] | --env-file <file>) --name <deployment> --reference <network> --sequencer <url> --registry <label>[:<min>:<max>][:<zone channel id>] [--registry ...] [--outdir <dir>]" >&2; }
+usage(){ echo "usage: plan.sh (--secret-file <file> [--payer-key-file <file>] | --env-file <file>) --name <deployment> --reference <network> --sequencer <url> --registry <label>[:<min>:<max>] [--registry ...] [--outdir <dir>]" >&2; }
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"                    # logos-lez-rln root
@@ -154,10 +144,9 @@ for ((i = 0; i < COUNT; i++)); do
       min_rate_limit: $r.min_rate_limit, max_rate_limit: $r.max_rate_limit,
       payer_public_key: .payer_public_key, treasury_public_key: $r.treasury_public_key,
       owner_account: .owner_account, tree_label: $r.label,
-      zone_channel_id: $r.zone_channel_id,
       registry_id: ("logos:" + .reference + ":" + $r.config_account_hex)
     }' "$PLAN_DIR/plan.json" > "$DEP_DIR/deployment.json"
-  echo "plan: $(jq -r .registry_id "$DEP_DIR/deployment.json")  zone channel $(jq -r .zone_channel_id "$DEP_DIR/deployment.json")  ($DEP_DIR/deployment.json)"
+  echo "plan: $(jq -r .registry_id "$DEP_DIR/deployment.json")  ($DEP_DIR/deployment.json)"
 done
 
 echo "plan: registration program $(jq -r .registration_program_id "$PLAN_DIR/plan.json")"

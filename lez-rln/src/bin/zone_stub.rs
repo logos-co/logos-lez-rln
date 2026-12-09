@@ -37,9 +37,8 @@
 //!
 //! Sources:
 //! - `sequencer` (the default; `--sequencer-url`): every block from genesis on, with the program's
-//!   events rebuilt from the public transactions whose root message goes to it (`zone::sequencer`).
-//!   The program refuses a `Register`, `Extend`, `Slash` or `Erase` another program sends, so no
-//!   such call is missed.
+//!   events rebuilt from the transactions whose root message goes to it (`zone::sequencer`). A call
+//!   into the program from another program is not seen.
 //! - `indexer` (`--indexer-url`): the events themselves, up to the indexer's last finalized block;
 //!   the indexer needs a Bedrock node. Expiry is applied at the blocks that carry events and at the
 //!   head. Events carry no durations, so `--active-duration-sec` and `--grace-duration-sec` give
