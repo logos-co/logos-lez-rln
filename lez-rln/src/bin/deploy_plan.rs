@@ -8,10 +8,11 @@
 //! all back.
 //!
 //! Programs are immutable and `Initialize` is one-shot: a wrong binary at a
-//! planned account, or a registry initialized with other parameters, is
-//! there for good and the planned ids are spent. So nothing is sent unless
-//! every planned account is either empty or already holds what the plan
-//! says, and a deploy that was interrupted is finished by running again.
+//! planned account, or a registry initialized with other parameters (its
+//! Zone channel id among them), is there for good and the planned ids are
+//! spent. So nothing is sent unless every planned account is either empty or
+//! already holds what the plan says, and a deploy that was interrupted is
+//! finished by running again.
 //!
 //! ```bash
 //! LEZ_RLN_DEPLOY_SECRET_FILE=<file> LEE_WALLET_HOME_DIR=<dir> LEZ_RLN_PAYER=<id> \
@@ -237,13 +238,14 @@ async fn main() {
             pending += 1;
         }
         println!(
-            "  Registry {:?}: {} at {}",
+            "  Registry {:?}: {} at {}, Zone channel {}",
             registry.label,
             match found {
                 Found::Nothing => "to initialize",
                 Found::AsPlanned => "initialized",
             },
-            registry.config_account
+            registry.config_account,
+            hex::encode(registry.params.zone_channel_id)
         );
     }
     if segments == 0 && pending == 0 {

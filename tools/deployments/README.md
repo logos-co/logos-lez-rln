@@ -41,13 +41,22 @@ holds, immutable, so that deploy can only be refused.
   "payer_public_key": "<66 hex>",
   "treasury_public_key": "<66 hex>",
   "owner_account": "<base58>",
-  "tree_label": "<label>"
+  "tree_label": "<label>",
+  "zone_channel_id": "<64 hex>"
 }
 ```
 
 A descriptor written by `plan.sh` / `deploy.sh` also carries `registry_id`
 (`logos:<network>:<64 hex of the config account>`, what a network preset
 names) and, until it is deployed, `"planned": true`.
+
+**A registry names its Zone channel.** `zone_channel_id` is the id of the
+channel on Bedrock that carries the registry's batches. `Initialize` writes it
+into the config, where a reader of the registry finds it, and it stays for the
+registry's life; the program itself never reads it, and no id depends on it.
+All zeros means the registry names no channel, which is what a registry gets
+when none is given: fine on a local chain with no zone behind it, permanent
+everywhere. Several registries may name the same channel.
 
 **A tree id is not chosen.** A registry belongs to the account that signed its
 `Initialize` (`owner_account`), and its tree id is what the registration
@@ -86,6 +95,15 @@ takes the initial key), over the L1 bridge, or by a transfer from something alre
 `--to-public-key`). Budget roughly
 `rate_limit x price_per_unit + 6.5e8` per registration — the fee reserve dwarfs
 the price, so an account sized only for the price cannot transact at all.
+
+The account that pays for a registration is recorded in the membership as its
+**holder**, and from then on only the holder may renew it (`Extend`, at the
+registration price again) or erase it once it has expired (`Erase`): both
+transactions must be signed by the holder, so `extend_member` and
+`erase_member` need the wallet that holds its key and `LEZ_RLN_PAYER` naming
+it. `Slash` is open to whoever holds the identity secret. The program takes
+`Register`, `Extend`, `Erase` and `Slash` only as the root message of a
+transaction, never from another program.
 
 There is no funding policy to choose any more, and no free-registration quota:
 the RLNTOK payment token, the RLNREC credit token, the faucet and `RegisterFree`
@@ -134,6 +152,11 @@ LEZ_RLN_REGISTRATION_PROGRAM_ID=<64hex> \
 LEZ_RLN_MIN_RATE_LIMIT=20 LEZ_RLN_MAX_RATE_LIMIT=100 \
   bash tools/deployments/provision.sh --name mix --payer <account-id>
 
+# a registry a zone is to read: name its Zone channel (the channel id, 64 hex).
+# deployment.json records it as zone_channel_id; unset, the registry names none.
+LEZ_RLN_ZONE_CHANNEL_ID_HEX=<64hex> \
+  bash tools/deployments/provision.sh --name my-run --payer <account-id>
+
 # reuse another sim's wallet (shared accounts), a label of its own, write into a consumer repo:
 bash tools/deployments/provision.sh --name shared --payer <account-id> --label shared-2 \
      --adopt-wallet /path/to/other/storage.json --outdir /path/to/consumer/deployments
@@ -159,7 +182,8 @@ network is up.
 bash tools/deployments/plan.sh --secret-file ~/secrets/testnet-x.secret \
      --payer-key-file ~/secrets/testnet-x.payer \
      --name testnet-x --reference <network> --sequencer <url> \
-     --registry relay:100:600 --registry mix:20:100
+     --registry relay:100:600:<relay zone channel id> \
+     --registry mix:20:100:<mix zone channel id>
 
 # when the chain is up and the payer is funded
 bash tools/deployments/deploy.sh --plan-dir deployments/testnet-x \
@@ -174,6 +198,18 @@ bash tools/deployments/deploy.sh --plan-dir deployments/testnet-x \
 registry, `deployments/<name>-<label>/deployment.json`, with the `registry_id`
 a preset needs. `deploy.sh` turns each into a deployed
 `{deployment.json, storage.json}`.
+
+**Each registry gets its Zone channel from its own `--registry`.** The
+argument is `<label>[:<min rate>:<max rate>][:<zone channel id>]`, the channel
+id 64 hex characters, so the two registries of one deployment name two
+channels (or the same one twice). A registry whose argument ends without a
+channel id takes `LEZ_RLN_ZONE_CHANNEL_ID_HEX` from `plan.sh`'s environment,
+and with that unset names no channel, which `plan.sh` says on stderr.
+`plan.json` records the id per registry (`registries[].zone_channel_id`) and
+`deploy.sh` initializes with exactly that: it reads no variable for it, and
+refuses a registry it finds initialized with another channel. A `plan.json`
+written before registries named a channel has no such field and is refused;
+run `plan.sh` again with the same arguments, which gives the same ids.
 
 Every transaction of a deploy costs one poll interval, 30 s by default,
 whatever the block time: the wallet sleeps that long before it looks for the
@@ -215,7 +251,8 @@ LEZ_RLN_PAYER_KEY=<64 hex>        # optional; leave the line out for the secret'
 ```bash
 bash tools/deployments/plan.sh --env-file ~/secrets/testnet-x.env \
      --name testnet-x --reference <network> --sequencer <url> \
-     --registry relay:100:600 --registry mix:20:100
+     --registry relay:100:600:<relay zone channel id> \
+     --registry mix:20:100:<mix zone channel id>
 bash tools/deployments/deploy.sh --plan-dir deployments/testnet-x \
      --env-file ~/secrets/testnet-x.env
 ```
@@ -266,8 +303,9 @@ treasuries): hand it on as carefully as the env file.
 states what a plan of that name must say, and both scripts hold a run to it:
 `plan.sh` before it writes anything, `deploy.sh` before it asks the chain
 anything (`tools/deployments/expected.sh`). A run that gives another program
-id, config account, tree id, owner, treasury, rate bound, price, duration or
-guest image is refused with every difference named: another secret, another
+id, config account, tree id, owner, treasury, rate bound, price, duration,
+Zone channel id (when the file holds one) or guest image is refused with
+every difference named: another secret, another
 label, a parameter changed by an argument or by a `LEZ_RLN_*` variable, a
 guest binary that is missing or is not the recorded one. `--allow-image-change`
 is refused for it too. The payer, the reference and the sequencer are a run's
@@ -322,10 +360,10 @@ deployed there.
 - *A header key signs only its own deploy.* The tools never use it for
   anything else, and neither should you: a signature authorizes the actors the
   transaction declares as signers.
-- *Parameters are not part of the id.* Rate bounds, durations, price and
-  treasury are in `plan.json`, and `deploy.sh` initializes with exactly those
-  and reads them back; changing them does not change the id. A preset's rate
-  limit has to lie inside the planned bounds.
+- *Parameters are not part of the id.* Rate bounds, durations, price,
+  treasury and Zone channel id are in `plan.json`, and `deploy.sh` initializes
+  with exactly those and reads them back; changing them does not change the
+  id. A preset's rate limit has to lie inside the planned bounds.
 - *The code is not part of the id.* `plan.json` records the image id of the
   guest binary present when it was made, and `deploy.sh` refuses another
   unless told `--allow-image-change`. `LEZ_RLN_GUEST_DIR` names the directory

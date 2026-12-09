@@ -29,6 +29,9 @@ export LEZ_RLN_SEQUENCER_HOME="${LEZ_RLN_SEQUENCER_HOME:-$E2E/sequencer-home}"
 # later. The guest refuses a zero active duration.
 export LEZ_RLN_ACTIVE_DURATION_SECS="${LEZ_RLN_ACTIVE_DURATION_SECS:-1}"
 export LEZ_RLN_GRACE_PERIOD_DURATION_SECS="${LEZ_RLN_GRACE_PERIOD_DURATION_SECS:-60}"
+# No zone reads this chain: a made-up channel id, so the test sees the config
+# store the one Initialize was given and not the all-zero default.
+export LEZ_RLN_ZONE_CHANNEL_ID_HEX="${LEZ_RLN_ZONE_CHANNEL_ID_HEX:-e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2}"
 export LEZ_RLN_LOCAL_SEQUENCER=1
 export LEE_WALLET_HOME_DIR="$E2E/wallet"
 # A throwaway wallet, unencrypted: the tools never prompt.

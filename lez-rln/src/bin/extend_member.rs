@@ -9,25 +9,26 @@
 //! optional `0x`: `register_member`'s `ID_COMMITMENT`. The program accepts an
 //! Extend only inside the grace period (`grace_period_start <= now_ms <
 //! expiry`) and moves the grace period start out by one grace period plus one
-//! active period. Renewal costs what registering the membership's rate limit
-//! costs: the payer signs and pays that and the fee.
+//! active period. Only the membership's holder, the account that paid for its
+//! registration, may renew it. Renewal costs what registering the membership's
+//! rate limit costs: the holder signs and pays that and the fee.
 //!
 //! Environment, as for `register_member`:
-//! - `LEE_WALLET_HOME_DIR`: `wallet_config.json` names the sequencer, the storage holds the payer's
-//!   key; `LEE_WALLET_PASSWORD` if it is sealed;
+//! - `LEE_WALLET_HOME_DIR`: `wallet_config.json` names the sequencer, the storage holds the
+//!   holder's key; `LEE_WALLET_PASSWORD` if it is sealed;
 //! - `LEZ_RLN_TREE_ID_HEX`, or `LEZ_RLN_REGISTRY_OWNER` (and `LEZ_RLN_TREE_LABEL`): the registry;
 //! - `LEZ_RLN_REGISTRATION_PROGRAM_ID`, else the `~/.logos-lez-rln/programs_<tree>.json` that
 //!   `run_setup` writes;
-//! - `LEZ_RLN_PAYER`: a funded account whose key the wallet holds;
+//! - `LEZ_RLN_PAYER`: the membership's holder, funded, whose key the wallet holds;
 //! - `LEZ_RLN_ACCOUNT_WAIT_ATTEMPTS`: 500 ms polls for the effect (default 360);
 //!   `LEZ_RLN_GAS_LIMIT`: the declared gas (default 10M).
 //!
 //! On success prints `CONFIG_ACCOUNT`, `TX_HASH`, `LEAF_INDEX`, the new
 //! `GRACE_PERIOD_START_TIMESTAMP_MS` and `EXPIRY_TIMESTAMP_MS`, and
 //! `PREVIOUS_EXPIRY_TIMESTAMP_MS`, one `KEY=value` per line. Exit 1 when there
-//! is no such membership, or the transaction reverts (fee charged, no effect),
-//! is not in a block in time, or moves the dates otherwise; exit 2 on bad
-//! arguments or environment.
+//! is no such membership, `LEZ_RLN_PAYER` is not its holder (nothing is sent),
+//! or the transaction reverts (fee charged, no effect), is not in a block in
+//! time, or moves the dates otherwise; exit 2 on bad arguments or environment.
 
 use logos_lez_rln::{
     fr_bytes::field_bytes_from_hex,
@@ -39,6 +40,7 @@ use logos_lez_rln::{
         derive_config_account, program_ids_or_exit,
     },
 };
+use nssa::AccountId;
 use rln_layouts::secs_to_millis;
 
 const USAGE: &str = "usage: extend_member --id-commitment <64 hex>";
@@ -96,6 +98,13 @@ async fn main() {
                 hex::encode(tree_id)
             ))
         });
+    let holder = AccountId::new(before.holder);
+    if holder != payer {
+        fail(&format!(
+            "the membership's holder is {holder}, and only the holder may renew it; \
+             LEZ_RLN_PAYER names {payer}"
+        ));
+    }
     let renewed_start = before
         .grace_period_start_timestamp_ms
         .saturating_add(secs_to_millis(before.grace_period_duration_sec))
