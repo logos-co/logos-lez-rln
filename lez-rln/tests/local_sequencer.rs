@@ -9,7 +9,8 @@
 //! Skipped unless `LEZ_RLN_LOCAL_SEQUENCER` is set. It needs:
 //!
 //! - `LEE_WALLET_HOME_DIR`: a wallet whose config names the local sequencer;
-//! - `LEZ_RLN_PAYER`: the genesis-funded account (deploys, pays, signs);
+//! - `LEZ_RLN_PAYER`: the genesis-funded account (deploys, pays, signs). It pays for every
+//!   registration, so it is the holder that extends and erases;
 //! - `LEZ_RLN_ACTIVE_DURATION_SECS` / `LEZ_RLN_GRACE_PERIOD_DURATION_SECS`: seconds, so extend and
 //!   erase become legal within a few clock ticks;
 //! - optional, `LEZ_RLN_INDEXER_URL`: an indexer of that chain whose event filter covers the
@@ -271,6 +272,11 @@ async fn registry_lifecycle_on_a_live_sequencer() {
         .expect("member A is registered");
     assert_eq!(membership_a.rate_limit, RATE_LIMIT);
     assert_eq!(membership_a.leaf_index, leaf_a);
+    assert_eq!(
+        membership_a.holder,
+        *payer.value(),
+        "the payer of a registration is the membership's holder"
+    );
 
     let set = wait_for_events(
         &source,

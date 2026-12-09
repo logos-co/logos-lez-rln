@@ -1245,8 +1245,9 @@ pub fn parse_account_id(raw: &str) -> Result<AccountId, String> {
 /// The account that signs a registration and pays for it.
 ///
 /// It signs the `Register` transaction, pays the registry price out of its
-/// native balance, and pays the transaction fee. No program can mint native
-/// balance, so this account must already have been funded at genesis
+/// native balance, pays the transaction fee, and becomes the membership's
+/// holder: the one account that may extend or erase it. No program can mint
+/// native balance, so this account must already have been funded at genesis
 /// (`dev.sh`'s `LEZ_RLN_GENESIS_FUND`), over the bridge, or by a transfer.
 pub fn resolve_payer() -> AccountId {
     fee_payer().unwrap_or_else(|| {
@@ -1465,6 +1466,9 @@ async fn assert_can_afford(
 /// has not landed after `wait_account_attempts()` polls (it was sent and may
 /// still land: check the chain before re-registering).
 ///
+/// `payer_id` signs, and the membership records it as its holder: the one
+/// account that may extend or erase it.
+///
 /// The config is read just before sending, for the price, the treasury and
 /// whether a leaf index is left; chain time for `now_ms`, which the message
 /// pins its validity window to. The index is not sent: the config assigns
@@ -1551,10 +1555,12 @@ pub async fn register_identity(
 
 /// Renew a membership that is currently inside its grace period.
 ///
-/// Renewal costs the same as registering the membership's rate limit, so
-/// `payer_id` must hold that much NATIVE balance on top of the fee reserve; it
-/// signs and is debited, and the config's treasury is credited. Anyone may pay
-/// for anyone's renewal.
+/// Renewal is the holder's alone: `payer_id` must be the account that paid
+/// for the registration, and a renewal by any other account is refused here,
+/// before anything is sent. It costs the same as registering the membership's
+/// rate limit, so the holder must hold that much NATIVE balance on top of the
+/// fee reserve; it signs and is debited, and the config's treasury is
+/// credited.
 pub async fn extend_membership(
     wallet_core: &mut Wallet,
     programs: &ProgramIds,
@@ -1570,6 +1576,12 @@ pub async fn extend_membership(
         read_membership(wallet_core, programs, tree_id, id_commitment),
     );
     let membership = membership.expect("extend: no membership for this id_commitment");
+    let holder = AccountId::new(membership.holder);
+    assert!(
+        holder == *payer_id,
+        "extend: the membership's holder is {holder}, and only the holder may renew it; the \
+         payer is {payer_id}"
+    );
     let treasury = AccountId::new(config.treasury_account_id);
     let ((), max_fee) = tokio::join!(
         require_treasury(wallet_core, treasury, "extend"),
@@ -1608,21 +1620,35 @@ pub async fn extend_membership(
     .await
 }
 
-/// Erase an expired membership, returning its rate limit to the pool. Any
-/// funded account can call this; a membership not yet expired is refused by
-/// the guest. Readers that expire leaves have already removed its leaf.
+/// Erase an expired membership, returning its rate limit to the pool.
+///
+/// Erasing is the holder's alone: `holder_id` must be the account that paid
+/// for the registration, and the wallet must hold its key, since it signs and
+/// pays the fee. An erase by any other account is refused here, before
+/// anything is sent; a membership not yet expired is refused by the guest.
+/// Readers that expire leaves have already removed its leaf.
 pub async fn erase_membership(
     wallet_core: &mut Wallet,
     programs: &ProgramIds,
     tree_id: &[u8; 32],
     id_commitment: &[u8; 32],
-    fee_payer_id: &AccountId,
+    holder_id: &AccountId,
 ) -> common::HashType {
     bytes_le_to_fr(id_commitment).expect("id_commitment is not a valid BN254 field element");
 
-    read_membership(wallet_core, programs, tree_id, id_commitment)
+    let membership = read_membership(wallet_core, programs, tree_id, id_commitment)
         .await
         .expect("erase: no membership for this id_commitment");
+    let holder = AccountId::new(membership.holder);
+    assert!(
+        holder == *holder_id,
+        "erase: the membership's holder is {holder}, and only the holder may erase it; the \
+         caller is {holder_id}"
+    );
+    assert!(
+        wallet_core.get_account_initial_key(holder).is_some(),
+        "erase: the holder {holder} is not in this wallet, and Erase is signed by it"
+    );
 
     // Erase pays no price, only the fee.
     let (max_fee, _) = quoted_fee_reserve(wallet_core, "erase").await;
@@ -1636,12 +1662,15 @@ pub async fn erase_membership(
         accounts: vec![
             membership_mention(programs, tree_id, id_commitment),
             config_mention(programs, tree_id),
+            // Nothing is debited: the holder's native actor is declared a
+            // signer so the root call holds the grant the program asks for.
+            AccountIdentity::Public(holder).balance(),
         ],
     };
     send_metered_tx(
         wallet_core,
         plan,
-        *fee_payer_id,
+        holder,
         max_fee,
         "Failed to erase membership",
     )

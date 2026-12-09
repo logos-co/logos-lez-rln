@@ -21,12 +21,13 @@
 //! cannot decode, so a successful one of those is an error here: this module
 //! and the program disagree.
 //!
-//! This sees only the program's own messages sent as a transaction's root.
-//! A call into the program from another program, or from the public part of
-//! a privacy-preserving transaction, emits events this cannot rebuild; the
-//! indexer ([`super::indexer`]) keeps the events themselves. This is a
-//! stand-in for local chains, where every transaction against the program is
-//! sent by this crate's tools.
+//! This sees only the program's own messages sent as a public transaction's
+//! root. The program accepts `Register`, `Extend`, `Slash` and `Erase` as a
+//! root call only, so a call into it from another program emits no event to
+//! miss. A privacy-preserving transaction is not read here; the indexer
+//! ([`super::indexer`]) keeps the events themselves. This is a stand-in for
+//! local chains, where every transaction against the program is sent by this
+//! crate's tools.
 
 use std::collections::HashMap;
 
@@ -639,6 +640,7 @@ mod tests {
             active_duration_sec: ACTIVE_SEC,
             grace_period_duration_sec: GRACE_SEC,
             leaf_index: 0,
+            holder: [0xBA; 32],
         };
         for _ in 0..2 {
             membership.grace_period_start_timestamp_ms +=

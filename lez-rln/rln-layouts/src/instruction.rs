@@ -42,6 +42,15 @@
 //! transaction and is also its fee payer. There is no payment token, no
 //! credit token and no faucet: no program can mint native balance, so it
 //! enters an account only at genesis, over the bridge, or by transfer.
+//!
+//! The payer of a `Register` becomes the membership's HOLDER. Only the holder
+//! may `Extend` or `Erase` the membership: both must carry its signature.
+//! `Slash` is the one exception, sent by whoever holds the identity secret.
+//!
+//! `Register`, `Extend`, `Erase` and `Slash` are accepted only as the ROOT
+//! call of a transaction. A message another program sends while a transaction
+//! executes is in no block, so the change it made would reach no reader of
+//! the chain's blocks.
 
 use borsh::{BorshDeserialize, BorshSerialize};
 use serde::{Deserialize, Serialize};
@@ -73,13 +82,15 @@ pub enum Message {
         max_rate_limit: u64,
     },
     // ── entry: sent to the config actor ──────────────────────────────────
-    /// Register `id_commitment` at `rate_limit`, paid by `payer`.
+    /// Register `id_commitment` at `rate_limit`, paid by `payer`, who becomes
+    /// the membership's holder. Root call only.
     Register {
         tree_id: [u8; 32],
         /// A BN254 field element, non-zero.
         id_commitment: [u8; 32],
         rate_limit: u64,
-        /// Signs the transaction; its native balance pays the price.
+        /// Signs the transaction; its native balance pays the price, and it
+        /// is recorded as the membership's holder.
         payer: [u8; 32],
         /// The submitter's reading of chain time, in milliseconds; dates
         /// the membership and bounds the validity window.
@@ -87,13 +98,15 @@ pub enum Message {
     },
 
     // ── entry: sent to the membership actor ──────────────────────────────
-    /// Remove a member whose identity secret is known.
+    /// Remove a member whose identity secret is known, from anyone. Root
+    /// call only.
     Slash {
         tree_id: [u8; 32],
         id_commitment: [u8; 32],
         identity_secret: [u8; 32],
     },
-    /// Renew a membership inside its grace period, paid by `payer`.
+    /// Renew a membership inside its grace period, paid by `payer`, which
+    /// must be the membership's holder and sign. Root call only.
     Extend {
         tree_id: [u8; 32],
         id_commitment: [u8; 32],
@@ -101,6 +114,7 @@ pub enum Message {
         now_ms: u64,
     },
     /// Remove an expired membership, returning its rate limit to the pool.
+    /// The membership's holder must sign. Root call only.
     Erase {
         tree_id: [u8; 32],
         id_commitment: [u8; 32],

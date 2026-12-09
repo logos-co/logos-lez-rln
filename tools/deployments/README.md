@@ -87,6 +87,15 @@ takes the initial key), over the L1 bridge, or by a transfer from something alre
 `rate_limit x price_per_unit + 6.5e8` per registration — the fee reserve dwarfs
 the price, so an account sized only for the price cannot transact at all.
 
+The account that pays for a registration is recorded in the membership as its
+**holder**, and from then on only the holder may renew it (`Extend`, at the
+registration price again) or erase it once it has expired (`Erase`): both
+transactions must be signed by the holder, so `extend_member` and
+`erase_member` need the wallet that holds its key and `LEZ_RLN_PAYER` naming
+it. `Slash` is open to whoever holds the identity secret. The program takes
+`Register`, `Extend`, `Erase` and `Slash` only as the root message of a
+transaction, never from another program.
+
 There is no funding policy to choose any more, and no free-registration quota:
 the RLNTOK payment token, the RLNREC credit token, the faucet and `RegisterFree`
 were all removed together. A descriptor carrying `funding`, `supply_holding` or
