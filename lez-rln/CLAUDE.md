@@ -291,7 +291,9 @@ exists (`plan_deployment`, `deploy_plan`, `tools/deployments/plan.sh` and
   that did not sign, so nobody is made the holder of a membership it did not
   ask for. `Extend` requires `payer == holder` and the holder's signature;
   `Erase` requires the holder's signature; `Slash` stays open to whoever
-  holds the identity secret.
+  holds the identity secret. The state carries no version: a reader built
+  against the earlier `rln-layouts` refuses it by size
+  (`MEMBERSHIP_STATE_SIZE`).
 - A handler learns that an account signed only from a grant, and the grant
   it looks for is the one over `Actor::native_balance(holder)`: the actor an
   account signs with. So an `Erase`, which debits nothing, still declares the
@@ -324,19 +326,6 @@ program, and this repo builds one guest), so
 `cycle_harness::a_chained_entry_message_is_refused` delivers each message to
 the guest `.bin` directly, once as a root call and once from another
 program's actor; the guest unit tests cover the same with a mock input.
-
-## The config names its Zone channel
-`ConfigState.zone_channel_id` (the last field, 32 bytes at offset 136; the
-state is 168 bytes) is the id of the Zone channel on Bedrock that carries
-the registry's batches. `Initialize` carries it as its last field and writes
-it once; the program never reads it, and no id depends on it. The host takes
-it from `LEZ_RLN_ZONE_CHANNEL_ID_HEX` (64 hex; unset means all zeros, "names
-no channel"), `plan_deployment` per registry from
-`--registry <label>[:<min>:<max>][:<zone channel id>]`, and `deploy_plan`
-from the plan file alone. Both states grew, and neither carries a version:
-a reader built against the earlier `rln-layouts` refuses them by size
-(`CONFIG_STATE_SIZE`, `MEMBERSHIP_STATE_SIZE`), and a plan file from before
-the field is refused by `specs_of`.
 
 ## The tree holds 512 leaves, and that is a lifetime count
 `next_index` only advances and an erased leaf's index is never reused, so

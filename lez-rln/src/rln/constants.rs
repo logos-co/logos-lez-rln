@@ -27,7 +27,6 @@ pub const CONFIG_OFFSET_GRACE_PERIOD_DURATION: usize = 108;
 pub const CONFIG_OFFSET_MIN_RATE_LIMIT: usize = 112;
 pub const CONFIG_OFFSET_MAX_RATE_LIMIT: usize = 120;
 pub const CONFIG_OFFSET_NEXT_INDEX: usize = 128;
-pub const CONFIG_OFFSET_ZONE_CHANNEL_ID: usize = 136;
 pub const CONFIG_SIZE: usize = rln_layouts::state::CONFIG_STATE_SIZE;
 
 // Layout source of truth: `rln_layouts::MembershipState`. Same caveat as the
@@ -65,7 +64,6 @@ mod tests {
             min_rate_limit: 0x1415,
             max_rate_limit: 0x1617,
             next_index: 0x1819,
-            zone_channel_id: [0x55; 32],
         };
         let b = borsh::to_vec(&config).expect("ConfigState serializes");
         let u64_at = |off: usize| u64::from_le_bytes(b[off..off + 8].try_into().unwrap());
@@ -96,11 +94,7 @@ mod tests {
         assert_eq!(u64_at(CONFIG_OFFSET_MIN_RATE_LIMIT), 0x1415);
         assert_eq!(u64_at(CONFIG_OFFSET_MAX_RATE_LIMIT), 0x1617);
         assert_eq!(u64_at(CONFIG_OFFSET_NEXT_INDEX), 0x1819);
-        assert_eq!(
-            &b[CONFIG_OFFSET_ZONE_CHANNEL_ID..CONFIG_OFFSET_ZONE_CHANNEL_ID + 32],
-            &[0x55; 32]
-        );
-        assert_eq!(CONFIG_OFFSET_ZONE_CHANNEL_ID + 32, CONFIG_SIZE);
+        assert_eq!(CONFIG_OFFSET_NEXT_INDEX + 8, CONFIG_SIZE);
     }
 
     #[test]

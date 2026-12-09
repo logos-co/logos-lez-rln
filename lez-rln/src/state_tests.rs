@@ -67,10 +67,6 @@ pub(crate) mod fixtures {
         0x95, 0x45,
     ];
 
-    /// The Zone channel every registry here names. The program stores it and
-    /// never reads it.
-    pub const ZONE_CHANNEL_ID: [u8; 32] = [0x2C; 32];
-
     pub const PRICE_PER_UNIT: u128 = 10_000;
     pub const DEFAULT_MAX_TOTAL_RATE_LIMIT: u64 = 1_000_000;
     pub const DEFAULT_MIN_RATE_LIMIT: u64 = 100;
@@ -280,7 +276,6 @@ pub(crate) mod fixtures {
             grace_period_duration_for_new_memberships_sec: grace_period_duration_sec,
             min_rate_limit,
             max_rate_limit,
-            zone_channel_id: ZONE_CHANNEL_ID,
         }
     }
 
@@ -656,9 +651,8 @@ mod tests {
             CONFIG_OFFSET_MAX_TOTAL_RATE_LIMIT, CONFIG_OFFSET_MIN_RATE_LIMIT,
             CONFIG_OFFSET_NEXT_INDEX, CONFIG_OFFSET_PRICE_PER_UNIT,
             CONFIG_OFFSET_TOTAL_REGISTRATIONS, CONFIG_OFFSET_TREASURY_ACCOUNT_ID,
-            CONFIG_OFFSET_TREE_ID, CONFIG_OFFSET_ZONE_CHANNEL_ID, CONFIG_SIZE,
-            MEMBERSHIP_OFFSET_HOLDER, MEMBERSHIP_SIZE, client::registration_leaf,
-            derive_config_account, derive_membership_account,
+            CONFIG_OFFSET_TREE_ID, CONFIG_SIZE, MEMBERSHIP_OFFSET_HOLDER, MEMBERSHIP_SIZE,
+            client::registration_leaf, derive_config_account, derive_membership_account,
         },
         zone::{Change, MembershipSet, MerkleProof, for_registry, proof_to_circuit},
     };
@@ -843,46 +837,6 @@ mod tests {
         assert_eq!(u64_at(CONFIG_OFFSET_MIN_RATE_LIMIT), DEFAULT_MIN_RATE_LIMIT);
         assert_eq!(u64_at(CONFIG_OFFSET_MAX_RATE_LIMIT), DEFAULT_MAX_RATE_LIMIT);
         assert_eq!(u64_at(CONFIG_OFFSET_NEXT_INDEX), 0, "no leaf assigned yet");
-        assert_eq!(
-            &data[CONFIG_OFFSET_ZONE_CHANNEL_ID..CONFIG_OFFSET_ZONE_CHANNEL_ID + 32],
-            &ZONE_CHANNEL_ID
-        );
-    }
-
-    /// The channel is the registry's own: two registries of one program each
-    /// keep the one their `Initialize` named.
-    #[test]
-    fn each_registry_stores_its_own_zone_channel() {
-        let (mut state, treasury_id) = bare_state();
-        let (owner_key, owner_id) = owner();
-        let other_label = label_seed("mix");
-        let other_tree = owner_tree_id(owner_id.value(), &other_label);
-        let other_channel = [0x3D; 32];
-        assert_ne!(other_channel, ZONE_CHANNEL_ID);
-
-        let ours = default_initialize(&treasury_id);
-        let theirs = with_field!(
-            with_field!(
-                default_initialize(&treasury_id),
-                Initialize {
-                    tree_label: other_label
-                }
-            ),
-            Initialize {
-                zone_channel_id: other_channel
-            }
-        );
-        for (tree_id, message) in [(TREE_ID, ours), (other_tree, theirs)] {
-            let tx = signed_init_tx(&state, &owner_key, &tree_id, message);
-            state
-                .transition_from_public_transaction(&tx, 1, GENESIS_TIMESTAMP_MS)
-                .expect("Initialize should succeed");
-        }
-        assert_eq!(config(&state).zone_channel_id, ZONE_CHANNEL_ID);
-        assert_eq!(
-            config_of(&state, &other_tree).zone_channel_id,
-            other_channel
-        );
     }
 
     /// Initialize writes the config and changes no member: no event.

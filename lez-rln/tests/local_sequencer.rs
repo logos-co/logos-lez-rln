@@ -13,7 +13,6 @@
 //!   registration, so it is the holder that extends and erases;
 //! - `LEZ_RLN_ACTIVE_DURATION_SECS` / `LEZ_RLN_GRACE_PERIOD_DURATION_SECS`: seconds, so extend and
 //!   erase become legal within a few clock ticks;
-//! - optional, `LEZ_RLN_ZONE_CHANNEL_ID_HEX`: the Zone channel id the config must then store;
 //! - optional, `LEZ_RLN_INDEXER_URL`: an indexer of that chain whose event filter covers the
 //!   program. Without it the events are rebuilt from the sequencer's own blocks
 //!   (`zone::sequencer`), which is how it runs against `dev.sh`.
@@ -227,14 +226,13 @@ async fn registry_lifecycle_on_a_live_sequencer() {
     let mut wallet = init_wallet().await;
     let registration_program = load_program();
     let payer = resolve_payer();
-    let params = RegistryParams::from_env();
 
     // ── deploy + init ─────────────────────────────────────────────────
     let registry = run_setup(
         &mut wallet,
         &registration_program,
         &tree_label,
-        &params,
+        &RegistryParams::from_env(),
         None,
     )
     .await;
@@ -249,10 +247,6 @@ async fn registry_lifecycle_on_a_live_sequencer() {
     let config = read_config(&wallet, &programs, &tree_id).await;
     assert_eq!(config.tree_id, tree_id);
     assert_eq!(config.active_duration_for_new_memberships_sec, active_sec);
-    assert_eq!(
-        config.zone_channel_id, params.zone_channel_id,
-        "the config stores the Zone channel Initialize named"
-    );
     assert_eq!(config.total_registrations, 0);
     assert_eq!(config.next_index, 0);
     let treasury = AccountId::new(config.treasury_account_id);

@@ -11,11 +11,6 @@
 //! binary's image id; otherwise it is deployed. Re-running against an
 //! initialized tree changes nothing.
 //!
-//! `LEZ_RLN_ZONE_CHANNEL_ID_HEX` (64 hex characters) names the Zone channel on
-//! Bedrock that carries the registry's batches; the config stores it for the
-//! registry's life. Unset, the registry names none (all zeros), which suits a
-//! local chain with no zone behind it.
-//!
 //! With `LEZ_RLN_DEPLOY_SECRET_FILE` and `LEZ_RLN_DEPLOY_NAME` the program,
 //! the owner and the treasury are the accounts that deployment derives
 //! (`rln::deploy_keys`); `deploy_plan` does the same for a whole plan.
@@ -26,8 +21,8 @@
 
 use logos_lez_rln::rln::{
     client::{
-        RegistryParams, TREE_ID_ENV, init_wallet, initial_key_of, load_program, read_config,
-        registry_owner, resolve_payer, run_setup, save_payment_account, tree_label_from_env,
+        RegistryParams, TREE_ID_ENV, init_wallet, initial_key_of, load_program, registry_owner,
+        resolve_payer, run_setup, save_payment_account, tree_label_from_env,
     },
     deploy_keys::DeployKeys,
     derive_config_account,
@@ -84,12 +79,5 @@ async fn main() {
     println!(
         "Config account:       {}",
         derive_config_account(&programs.registration, &tree_id)
-    );
-    // Read back: a registry that was already initialized keeps the channel
-    // it was created with, whatever the environment names now.
-    let config = read_config(&wallet_core, &programs, &tree_id).await;
-    println!(
-        "Zone channel:         {}",
-        hex::encode(config.zone_channel_id)
     );
 }

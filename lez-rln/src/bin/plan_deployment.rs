@@ -7,20 +7,13 @@
 //!
 //! ```bash
 //! LEZ_RLN_DEPLOY_SECRET_FILE=<file> LEZ_RLN_DEPLOY_NAME=<name> \
-//!   cargo run --bin plan_deployment -- \
-//!     --registry relay:100:600:<relay channel id> --registry mix:20:100:<mix channel id>
+//!   cargo run --bin plan_deployment -- --registry relay:100:600 --registry mix:20:100
 //! ```
 //!
-//! `--registry <label>[:<min rate>:<max rate>][:<zone channel id>]` plans one
-//! registry; repeat it for more. Bounds default to `LEZ_RLN_MIN_RATE_LIMIT` /
+//! `--registry <label>[:<min rate>:<max rate>]` plans one registry; repeat it
+//! for more. Bounds default to `LEZ_RLN_MIN_RATE_LIMIT` /
 //! `LEZ_RLN_MAX_RATE_LIMIT`, durations to `LEZ_RLN_ACTIVE_DURATION_SECS` /
 //! `LEZ_RLN_GRACE_PERIOD_DURATION_SECS`, as `run_setup` reads them.
-//!
-//! The Zone channel id (64 hex characters) names the channel on Bedrock that
-//! carries the registry's batches. A registry that gives none takes
-//! `LEZ_RLN_ZONE_CHANNEL_ID_HEX`, and with that unset names no channel (all
-//! zeros), which is said on stderr: `Initialize` writes it for the registry's
-//! life.
 //!
 //! `LEZ_RLN_PAYER_KEY_FILE` names a file holding the payer's own account
 //! secret (64 hex characters): the plan then names that account as the payer
@@ -31,7 +24,7 @@
 //! records none: the ids do not depend on the code.
 
 use logos_lez_rln::rln::{
-    client::{NO_ZONE_CHANNEL_ID, RegistryParams, ZONE_CHANNEL_ID_ENV, registration_binary},
+    client::{RegistryParams, registration_binary},
     deploy_keys::{
         DEPLOY_NAME_ENV, DEPLOY_SECRET_FILE_ENV, DeployKeys, PAYER_KEY_FILE_ENV, payer_key_from_env,
     },
@@ -41,13 +34,11 @@ use nssa::program::Program;
 
 fn usage() -> ! {
     eprintln!(
-        "usage: plan_deployment --registry <label>[:<min rate>:<max rate>][:<zone channel id>] \
-         [--registry ...]\n\
+        "usage: plan_deployment --registry <label>[:<min rate>:<max rate>] [--registry ...]\n\
          \n\
          {DEPLOY_SECRET_FILE_ENV} names the file holding the deployment secret (64 hex\n\
          characters); {DEPLOY_NAME_ENV} names the deployment; {PAYER_KEY_FILE_ENV},\n\
-         when set, a file holding the payer's own account secret; {ZONE_CHANNEL_ID_ENV},\n\
-         when set, the Zone channel id (64 hex characters) of a registry that gives none."
+         when set, a file holding the payer's own account secret."
     );
     std::process::exit(2);
 }
@@ -76,15 +67,6 @@ fn main() {
                 registries.push(RegistrySpec::parse(&raw, defaults).unwrap_or_else(|e| fail(&e)));
             }
             _ => usage(),
-        }
-    }
-    for registry in &registries {
-        if registry.params.zone_channel_id == NO_ZONE_CHANNEL_ID {
-            eprintln!(
-                "plan_deployment: the registry {:?} names no Zone channel (all zeros): give \
-                 one in --registry or in {ZONE_CHANNEL_ID_ENV} if a zone is to read it",
-                registry.label
-            );
         }
     }
     let keys = DeployKeys::from_env()

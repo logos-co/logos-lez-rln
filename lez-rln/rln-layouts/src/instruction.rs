@@ -80,8 +80,6 @@ pub enum Message {
         /// `0 < min <= max`.
         min_rate_limit: u64,
         max_rate_limit: u64,
-        /// The Zone channel on Bedrock that carries this registry's batches.
-        zone_channel_id: [u8; 32],
     },
     // ── entry: sent to the config actor ──────────────────────────────────
     /// Register `id_commitment` at `rate_limit`, paid by `payer`, who becomes

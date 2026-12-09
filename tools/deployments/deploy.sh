@@ -17,11 +17,6 @@
 # descriptor into a deployed one, {deployment.json, storage.json}, and runs
 # verify.sh on it.
 #
-# Each registry is initialized with the parameters plan.json records for it,
-# its Zone channel id among them (`registries[].zone_channel_id`, from
-# plan.sh's --registry). Nothing here reads LEZ_RLN_ZONE_CHANNEL_ID_HEX: to
-# change a channel, make the plan again before anything is deployed.
-#
 # Programs are immutable and Initialize is one-shot, so a mistake at a
 # planned account cannot be taken back and spends the ids. Hence the order:
 # every check first, and `--check` to stop there. A run that was interrupted
@@ -163,7 +158,6 @@ for ((i = 0; i < COUNT; i++)); do
       min_rate_limit: $r.min_rate_limit, max_rate_limit: $r.max_rate_limit,
       payer_public_key: .payer_public_key, treasury_public_key: $r.treasury_public_key,
       owner_account: .owner_account, tree_label: $r.label,
-      zone_channel_id: $r.zone_channel_id,
       registry_id: ("logos:" + .reference + ":" + $r.config_account_hex)
     }' "$PLAN_DIR/deployed.json" > "$DEP_DIR/deployment.json"
   # The wallet holds the payer, the owner, the treasuries and the program

@@ -105,35 +105,6 @@ pub fn rate_limit_bounds() -> (u64, u64) {
     (min, max)
 }
 
-/// Names the Zone channel on Bedrock that carries a new registry's batches:
-/// the channel id, 64 hex characters.
-pub const ZONE_CHANNEL_ID_ENV: &str = "LEZ_RLN_ZONE_CHANNEL_ID_HEX";
-
-/// What a registry that names no Zone channel stores: all zeros. A reader
-/// that looks for its own channel in the config finds none.
-pub const NO_ZONE_CHANNEL_ID: [u8; 32] = [0; 32];
-
-/// A Zone channel id from its 64 hex characters.
-pub fn parse_zone_channel_id(raw: &str) -> Result<[u8; 32], String> {
-    let mut id = [0u8; 32];
-    hex::decode_to_slice(raw.trim(), &mut id)
-        .map_err(|e| format!("a Zone channel id is 64 hex characters, got {raw:?}: {e}"))?;
-    Ok(id)
-}
-
-/// The Zone channel id a new registry stamps into its config:
-/// `LEZ_RLN_ZONE_CHANNEL_ID_HEX`, or [`NO_ZONE_CHANNEL_ID`] when it is unset
-/// (a local chain with no zone behind it). `Initialize` is one-shot, so a
-/// registry a zone is to read needs the variable set before it is created.
-/// The program never reads the id, so nothing else depends on it.
-pub fn zone_channel_id() -> [u8; 32] {
-    std::env::var(ZONE_CHANNEL_ID_ENV)
-        .ok()
-        .map_or(NO_ZONE_CHANNEL_ID, |raw| {
-            parse_zone_channel_id(&raw).unwrap_or_else(|e| panic!("{ZONE_CHANNEL_ID_ENV}: {e}"))
-        })
-}
-
 /// What a registry is created with. `Initialize` fixes all of it for the
 /// registry's life, and none of it is part of the registry's id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,14 +115,11 @@ pub struct RegistryParams {
     pub grace_period_duration_sec: u32,
     pub min_rate_limit: u64,
     pub max_rate_limit: u64,
-    /// The Zone channel on Bedrock that carries the registry's batches.
-    pub zone_channel_id: [u8; 32],
 }
 
 impl RegistryParams {
-    /// The defaults, with the durations, the bounds and the Zone channel the
-    /// environment names (`membership_durations`, `rate_limit_bounds`,
-    /// `zone_channel_id`).
+    /// The defaults, with the durations and the bounds the environment names
+    /// (`membership_durations`, `rate_limit_bounds`).
     pub fn from_env() -> Self {
         let (active_duration_sec, grace_period_duration_sec) = membership_durations();
         let (min_rate_limit, max_rate_limit) = rate_limit_bounds();
@@ -162,7 +130,6 @@ impl RegistryParams {
             grace_period_duration_sec,
             min_rate_limit,
             max_rate_limit,
-            zone_channel_id: zone_channel_id(),
         }
     }
 
@@ -175,7 +142,6 @@ impl RegistryParams {
             grace_period_duration_sec: config.grace_period_duration_for_new_memberships_sec,
             min_rate_limit: config.min_rate_limit,
             max_rate_limit: config.max_rate_limit,
-            zone_channel_id: config.zone_channel_id,
         }
     }
 }
@@ -1185,10 +1151,6 @@ pub async fn initialize_registry(
             "  Rate limit bounds: {}..={}",
             params.min_rate_limit, params.max_rate_limit
         );
-        println!("  Zone channel: {}", hex::encode(params.zone_channel_id));
-        if params.zone_channel_id == NO_ZONE_CHANNEL_ID {
-            println!("  (all zeros: this registry names no Zone channel, for its whole life)");
-        }
         // Sent to the owner's own account, which signs: the program reads
         // the tree id off the signer and forwards to the config itself.
         send_init_tx(
@@ -1206,7 +1168,6 @@ pub async fn initialize_registry(
                 grace_period_duration_for_new_memberships_sec: params.grace_period_duration_sec,
                 min_rate_limit: params.min_rate_limit,
                 max_rate_limit: params.max_rate_limit,
-                zone_channel_id: params.zone_channel_id,
             },
             "InitializeConfig",
             config,
@@ -1833,19 +1794,6 @@ mod tests {
             ..devnet_quote()
         };
         assert_eq!(fee_reserve_from(&quote, u64::MAX), u128::MAX);
-    }
-
-    #[test]
-    fn a_zone_channel_id_is_64_hex_characters() {
-        let digits = "2c".repeat(32);
-        assert_eq!(parse_zone_channel_id(&digits), Ok([0x2C; 32]));
-        assert_eq!(
-            parse_zone_channel_id(&format!(" {digits}\n")),
-            Ok([0x2C; 32])
-        );
-        for raw in ["", "2c2c", &"2c".repeat(33), &"zz".repeat(32)] {
-            assert!(parse_zone_channel_id(raw).is_err(), "{raw:?}");
-        }
     }
 
     fn image_id() -> ProgramId {

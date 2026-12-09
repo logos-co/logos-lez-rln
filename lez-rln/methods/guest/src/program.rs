@@ -195,7 +195,6 @@ pub fn handle_message(input: &ReceiveInput, msg: Message) -> Response {
             grace_period_duration_for_new_memberships_sec,
             min_rate_limit,
             max_rate_limit,
-            zone_channel_id,
         } => {
             let Some(owner) = input.from else {
                 // Submitted by the transaction: this is the owner's account,
@@ -218,7 +217,6 @@ pub fn handle_message(input: &ReceiveInput, msg: Message) -> Response {
                             grace_period_duration_for_new_memberships_sec,
                             min_rate_limit,
                             max_rate_limit,
-                            zone_channel_id,
                         },
                     )
                     .with_pda_seeds([PdaSeed::new(seed)]),
@@ -266,7 +264,6 @@ pub fn handle_message(input: &ReceiveInput, msg: Message) -> Response {
                 min_rate_limit,
                 max_rate_limit,
                 next_index: 0,
-                zone_channel_id,
             }))
         }
         Message::Register {
@@ -578,7 +575,6 @@ mod tests {
     const OWNER: [u8; 32] = [0x66; 32];
     const LABEL: [u8; 32] = [0x77; 32];
     const TREASURY: [u8; 32] = [0x33; 32];
-    const ZONE_CHANNEL: [u8; 32] = [0x35; 32];
     /// The payer of every registration here, and so the holder of every
     /// membership.
     const PAYER: [u8; 32] = [0x44; 32];
@@ -694,7 +690,6 @@ mod tests {
             min_rate_limit: MIN_RATE,
             max_rate_limit: MAX_RATE,
             next_index: NEXT_INDEX,
-            zone_channel_id: ZONE_CHANNEL,
         }
     }
 
@@ -780,7 +775,6 @@ mod tests {
             grace_period_duration_for_new_memberships_sec: GRACE_SEC,
             min_rate_limit,
             max_rate_limit,
-            zone_channel_id: ZONE_CHANNEL,
         }
     }
 

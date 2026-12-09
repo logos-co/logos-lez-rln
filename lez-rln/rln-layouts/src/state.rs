@@ -13,7 +13,7 @@ use crate::{LEAF_CAPACITY, secs_to_millis};
 
 /// Borsh layout for the registration program's config account.
 ///
-/// Fixed size: 168 bytes. Field declaration order matches the byte layout
+/// Fixed size: 136 bytes. Field declaration order matches the byte layout
 /// (Borsh encodes fixed-width primitives + fixed arrays in declaration order
 /// with no length prefixes).
 ///
@@ -46,10 +46,6 @@ pub struct ConfigState {
     /// The leaf index the next registration takes. Only ever advances: an
     /// erased or slashed membership's index is never reused.
     pub next_index: u64,
-    /// The Zone channel on Bedrock that carries this registry's batches.
-    /// The program never reads it: it is where a reader of the config learns
-    /// which channel the registry belongs to.
-    pub zone_channel_id: [u8; 32],
 }
 
 impl ConfigState {
@@ -102,9 +98,9 @@ impl MembershipState {
 /// Offset readers in the host and in `logos-rln-lez-module` assert an account
 /// is exactly this long before trusting a byte offset into it. `ConfigState`
 /// carries no version discriminator, so the length is the only thing that
-/// distinguishes this layout from an older one (160 bytes with the merkle
-/// program id first, 136 before the zone channel id).
-pub const CONFIG_STATE_SIZE: usize = 168;
+/// distinguishes this layout from an older one (160 bytes, with the merkle
+/// program id first).
+pub const CONFIG_STATE_SIZE: usize = 136;
 
 /// Serialized size of [`MembershipState`], in bytes (56 before the leaf
 /// index, 64 before the holder).
@@ -127,7 +123,6 @@ mod tests {
             min_rate_limit: 0x1112_1314,
             max_rate_limit: 0x1516_1718,
             next_index: 0x191A_1B1C,
-            zone_channel_id: [0xDD; 32],
         }
     }
 
@@ -175,7 +170,6 @@ mod tests {
         assert_eq!(u64_at(112), 0x1112_1314, "min_rate_limit @112");
         assert_eq!(u64_at(120), 0x1516_1718, "max_rate_limit @120");
         assert_eq!(u64_at(128), 0x191A_1B1C, "next_index @128");
-        assert_eq!(&b[136..168], &[0xDD; 32], "zone_channel_id @136");
     }
 
     #[test]

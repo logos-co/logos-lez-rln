@@ -444,7 +444,6 @@ mod tests {
                 grace_period_duration_for_new_memberships_sec: GRACE_SEC,
                 min_rate_limit: 1,
                 max_rate_limit: 100,
-                zone_channel_id: [0x2C; 32],
             },
         )
     }

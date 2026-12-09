@@ -104,10 +104,6 @@ zerokit against that tree's root, and verifies it.
 (unset: the empty label) and prints the tree id. The other tools name the
 tree either by that id (`LEZ_RLN_TREE_ID_HEX`) or by its owner and label
 (`LEZ_RLN_REGISTRY_OWNER=<account id>`, `LEZ_RLN_TREE_LABEL`).
-`LEZ_RLN_ZONE_CHANNEL_ID_HEX` (64 hex characters) names the Zone channel on
-Bedrock that carries the registry's batches; `run_setup` writes it into the
-config for the registry's life and prints it. Unset, the registry names no
-channel (all zeros), which is enough for a local chain with no zone behind it.
 
 `extend_member --id-commitment <hex>`, `slash_member --id-commitment <hex>
 --identity-secret <hex>` and `erase_member --id-commitment <hex>` send one
@@ -302,7 +298,7 @@ zero-padded to 32 bytes (string labels) or passed through (32-byte args).
 
 | Account          | Seeds                                       | Contents                                              |
 |------------------|---------------------------------------------|-------------------------------------------------------|
-| Config           | `["config", tree_id]`                       | Tree ID, price, treasury, rate limit tracking, membership durations, rate bounds, next leaf index, Zone channel id (168 B) |
+| Config           | `["config", tree_id]`                       | Tree ID, price, treasury, rate limit tracking, membership durations, rate bounds, next leaf index (136 B) |
 | Membership       | `["membership", tree_id, id_commitment]`    | Per-identity rate limit, dates, leaf index and holder (96 B) |
 
 The treasury is deliberately **not** a PDA. A PDA is spendable only by its
@@ -323,10 +319,8 @@ internal to the program's own actors.
 
 **Initialize** (to the owner's own account, which signs) — Writes the config
 PDA of the registry that account owns under the message's label: tree ID,
-price, treasury, rate-limit cap and bounds, membership durations, the id of
-the Zone channel on Bedrock that carries the registry's batches (stored for
-readers, never read by the program), and `next_index` 0. A program is told
-who signed only for the account a message is
+price, treasury, rate-limit cap and bounds, membership durations, and
+`next_index` 0. A program is told who signed only for the account a message is
 delivered to, so the message enters at the owner's account, where the tree id
 is computed, and the program forwards it to that tree's config, which accepts
 it from nowhere else. One-shot: a non-empty state is refused.
