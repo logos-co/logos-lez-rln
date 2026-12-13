@@ -31,9 +31,11 @@
 //! to the native program, which debits nothing without it.
 //!
 //! The payer of a `Register` becomes the membership's holder, and `Extend`
-//! and `Erase` are the holder's alone: each must carry the grant over the
-//! holder's native balance, which a root call holds only if the holder
-//! signed. `Slash` is the one exception: whoever holds the secret sends it.
+//! is the holder's alone: it must carry the grant over the holder's native
+//! balance, which a root call holds only if the holder signed. `Erase` is
+//! permissionless once the membership has expired so anyone can reclaim rate
+//! limit back to the registry pool. `Slash` is also permissionless: whoever
+//! holds the secret sends it.
 //!
 //! `Register`, `Extend`, `Erase` and `Slash` are accepted only as the root
 //! call of a transaction (`require_root_call`): a message another program
@@ -424,8 +426,9 @@ pub fn handle_message(input: &ReceiveInput, msg: Message) -> Response {
                 membership.id_commitment == id_commitment,
                 "membership id_commitment mismatch"
             );
-            // Nobody but the holder closes a membership.
-            require_signed_by_holder(input, membership.holder, "Erase");
+            // Permissionless once expired: anyone may reclaim rate limit back
+            // to the registry pool (a lost key or retired allocator must not
+            // permanently lock up `max_total_rate_limit`).
             ensure!(
                 is_expired(
                     membership.grace_period_start_timestamp_ms,
@@ -1586,13 +1589,12 @@ mod tests {
         );
     }
 
-    /// Anyone else closing the membership would decide for the holder when
-    /// it ends.
+    /// Anyone may erase an already-expired membership so lost keys or retired
+    /// allocators cannot permanently exhaust `max_total_rate_limit`.
     #[test]
-    #[should_panic(expected = "Erase must be signed by the membership's holder")]
-    fn erase_refuses_a_signer_that_is_not_the_holder() {
+    fn erase_allows_a_non_holder_signer_after_expiry() {
         let grace_start = NOW_MS - secs_to_millis(GRACE_SEC);
-        let _ = handle_message(
+        let response = handle_message(
             &signed_by_another(receive(
                 membership_actor(&commitment()),
                 None,
@@ -1600,19 +1602,53 @@ mod tests {
             )),
             erase(NOW_MS),
         );
+        assert_eq!(post_state(&response), Vec::<u8>::new());
+        assert_window(&response, NOW_MS);
+        assert_eq!(
+            response.sync_messages,
+            vec![SyncMessage::new(config_actor(), &release(commitment()))]
+        );
+        assert_eq!(
+            events(&response),
+            vec![RlnEvent::Erased(Erased {
+                tree_id: TREE_ID,
+                id_commitment: commitment(),
+            })]
+        );
     }
 
-    /// A transaction nobody the membership knows signed.
+    /// An expired membership can also be erased by an unsigned root call.
     #[test]
-    #[should_panic(expected = "Erase must be signed by the membership's holder")]
-    fn erase_refuses_an_unsigned_root_call() {
+    fn erase_allows_an_unsigned_root_call_after_expiry() {
         let grace_start = NOW_MS - secs_to_millis(GRACE_SEC);
-        let _ = handle_message(
+        let response = handle_message(
             &receive(
                 membership_actor(&commitment()),
                 None,
                 &membership_state(grace_start),
             ),
+            erase(NOW_MS),
+        );
+        assert_eq!(post_state(&response), Vec::<u8>::new());
+        assert_window(&response, NOW_MS);
+        assert_eq!(
+            response.sync_messages,
+            vec![SyncMessage::new(config_actor(), &release(commitment()))]
+        );
+    }
+
+    /// Permissionless erase still enforces expiry: a non-holder cannot erase
+    /// an active or grace-period membership.
+    #[test]
+    #[should_panic(expected = "exit 18: CannotEraseUnexpiredMembership")]
+    fn erase_by_non_holder_refuses_unexpired_membership() {
+        let grace_start = NOW_MS - secs_to_millis(GRACE_SEC) + 1;
+        let _ = handle_message(
+            &signed_by_another(receive(
+                membership_actor(&commitment()),
+                None,
+                &membership_state(grace_start),
+            )),
             erase(NOW_MS),
         );
     }

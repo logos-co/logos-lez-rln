@@ -2618,43 +2618,50 @@ mod tests {
         assert_eq!(set.root(), dense_root(&[]));
     }
 
-    /// SECURITY (erasing is the holder's): an expired membership is still
-    /// its holder's to close. An Erase signed by another account, or by
-    /// nobody, is refused and changes nothing; the holder's then succeeds.
+    /// Permissionless erase after expiry: any non-holder can reclaim rate
+    /// limit once expired, but a non-holder still cannot erase an active or
+    /// grace-period membership.
     #[test]
-    fn erase_by_an_account_that_is_not_the_holder_is_refused() {
+    fn erase_by_a_non_holder_succeeds_after_expiry_and_reclaims_rate_limit() {
         let (mut setup, idc) = registered_at_genesis(0xAB);
         let (other_key, other_id) = keypair(7);
         fund_native(&mut setup.state, &other_id, DEFAULT_PAYER_BALANCE);
-        setup.now_ms = GENESIS_TIMESTAMP_MS + ACTIVE_MS + GRACE_MS + 1;
-        let before = membership(&setup.state, &idc);
         assert_eq!(
-            before.as_ref().map(|m| m.holder),
+            membership(&setup.state, &idc).map(|m| m.holder),
             Some(*setup.payer_id.value())
         );
-        let config_before = config_bytes(&setup.state);
-        let events_before = setup.events.len();
 
-        let cases: [(&str, Vec<&TestSigner>); 2] =
-            [("another account", vec![&other_key]), ("nobody", vec![])];
-        for (what, signers) in cases {
-            let tx = erase_tx(&setup.state, &signers, erase_msg(&setup, idc));
+        // Non-holder cannot erase while active or in grace period.
+        for (what, ts) in [
+            ("active", GENESIS_TIMESTAMP_MS + 1),
+            ("grace", GENESIS_TIMESTAMP_MS + ACTIVE_MS + 1),
+        ] {
+            setup.now_ms = ts;
+            let tx = erase_tx(&setup.state, &[&other_key], erase_msg(&setup, idc));
             let result = setup.apply(&tx);
             assert!(
                 matches!(result, Err(LeeError::ProgramExecutionFailed(_))),
-                "an Erase signed by {what} must fail in the guest, got {result:?}"
+                "non-holder Erase during {what} must fail, got {result:?}"
             );
-            assert_eq!(membership(&setup.state, &idc), before, "{what}: not erased");
-            assert_eq!(
-                config_bytes(&setup.state),
-                config_before,
-                "{what}: config untouched"
+            assert!(
+                membership(&setup.state, &idc).is_some(),
+                "{what}: still present"
             );
         }
-        assert_eq!(setup.events.len(), events_before, "no event");
 
-        erase(&mut setup, idc).expect("the holder's erase");
+        // Once expired, non-holder erase succeeds and returns rate limit to pool.
+        setup.now_ms = GENESIS_TIMESTAMP_MS + ACTIVE_MS + GRACE_MS + 1;
+        let tx = erase_tx(&setup.state, &[&other_key], erase_msg(&setup, idc));
+        let events = setup.apply(&tx).expect("non-holder erase after expiry");
         assert!(membership(&setup.state, &idc).is_none());
+        assert_eq!(config(&setup.state).current_total_rate_limit, 0);
+        assert_eq!(
+            events,
+            vec![RlnEvent::Erased(Erased {
+                tree_id: TREE_ID,
+                id_commitment: idc,
+            })]
+        );
     }
 
     #[test]

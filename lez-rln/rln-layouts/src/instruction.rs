@@ -44,8 +44,10 @@
 //! enters an account only at genesis, over the bridge, or by transfer.
 //!
 //! The payer of a `Register` becomes the membership's HOLDER. Only the holder
-//! may `Extend` or `Erase` the membership: both must carry its signature.
-//! `Slash` is the one exception, sent by whoever holds the identity secret.
+//! may `Extend` the membership (it must carry its signature). `Erase` is
+//! permissionless once the membership has expired so anyone can reclaim rate
+//! limit back to the registry pool. `Slash` is also permissionless, sent by
+//! whoever holds the identity secret.
 //!
 //! `Register`, `Extend`, `Erase` and `Slash` are accepted only as the ROOT
 //! call of a transaction. A message another program sends while a transaction
@@ -114,7 +116,7 @@ pub enum Message {
         now_ms: u64,
     },
     /// Remove an expired membership, returning its rate limit to the pool.
-    /// The membership's holder must sign. Root call only.
+    /// Permissionless once expired. Root call only.
     Erase {
         tree_id: [u8; 32],
         id_commitment: [u8; 32],
