@@ -72,7 +72,7 @@ use std::{
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{ConnectInfo, Path, Request, State, connect_info::Connected},
+    extract::{ConnectInfo, Path, Query, Request, State, connect_info::Connected},
     http::{StatusCode, header::CONTENT_LENGTH},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -401,12 +401,42 @@ fn with_registry(
     })
 }
 
-async fn roots(State(shared): State<Shared>, Path(window_size): Path<usize>) -> Response {
-    with_registry(&shared, None, |tree| Ok(tree.roots_json(window_size)))
+async fn summary(State(shared): State<Shared>) -> Json<Value> {
+    let registries = shared.read().expect("registries lock");
+    let list: Vec<Value> = registries
+        .trees
+        .iter()
+        .map(|tree| {
+            json!({
+                "tree_id": hex::encode(tree.tree_id()),
+                "root": hex::encode(tree.set().root()),
+            })
+        })
+        .collect();
+    Json(json!({
+        "api_version": 1,
+        "registries": list,
+    }))
 }
 
-async fn merkle_proof(State(shared): State<Shared>, Path(leaf): Path<String>) -> Response {
-    with_registry(&shared, None, |tree| tree.merkle_proof_json(&leaf))
+async fn roots(
+    State(shared): State<Shared>,
+    Path(window_size): Path<usize>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    with_registry(&shared, query.get("registry").map(String::as_str), |tree| {
+        Ok(tree.roots_json(window_size))
+    })
+}
+
+async fn merkle_proof(
+    State(shared): State<Shared>,
+    Path(leaf): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    with_registry(&shared, query.get("registry").map(String::as_str), |tree| {
+        tree.merkle_proof_json(&leaf)
+    })
 }
 
 async fn registry_roots(
@@ -764,6 +794,7 @@ fn router(shared: Shared, faults: Arc<Faults>, fault_control: bool) -> Router {
 
 fn zone_router(shared: Shared) -> Router {
     Router::new()
+        .route("/", get(summary))
         .route("/health", get(|| async { "ok" }))
         .route("/roots/{window_size}", get(roots))
         .route("/merkle_proof/{leaf}", get(merkle_proof))
@@ -944,5 +975,76 @@ async fn main() {
     tokio::select! {
         result = served => result.unwrap_or_else(|e| fail(&format!("server: {e}"))),
         _ = poller => fail("the poller stopped"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_shared() -> (Shared, AccountId, [u8; 32], [u8; 32]) {
+        let program = AccountId::new([0xAA; 32]);
+        let tree_a = [0x11; 32];
+        let tree_b = [0x22; 32];
+        let shared: Shared = Arc::new(RwLock::new(Registries::new(
+            &program,
+            &[tree_a, tree_b],
+            Settlement::default(),
+            Some(Durations {
+                active_sec: 3600,
+                grace_sec: 600,
+            }),
+        )));
+        (shared, program, tree_a, tree_b)
+    }
+
+    #[tokio::test]
+    async fn summary_reports_api_version_and_registries() {
+        let (shared, _, tree_a, tree_b) = test_shared();
+        let Json(body) = summary(State(shared)).await;
+        assert_eq!(body["api_version"], 1);
+        let regs = body["registries"].as_array().unwrap();
+        assert_eq!(regs.len(), 2);
+        assert_eq!(regs[0]["tree_id"], hex::encode(tree_a));
+        assert_eq!(regs[1]["tree_id"], hex::encode(tree_b));
+    }
+
+    #[tokio::test]
+    async fn query_param_routes_to_named_registry_by_tree_or_config_pda() {
+        let (shared, program, _, tree_b) = test_shared();
+        let config_b = derive_config_account(&program, &tree_b);
+
+        // Unknown registry returns 404.
+        let resp = roots(
+            State(shared.clone()),
+            Path(5),
+            Query(HashMap::from([(
+                "registry".to_string(),
+                hex::encode([0xFF; 32]),
+            )])),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // Named by tree_id or config PDA returns 200.
+        for key in [hex::encode(tree_b), hex_id(&config_b)] {
+            let resp = roots(
+                State(shared.clone()),
+                Path(5),
+                Query(HashMap::from([("registry".to_string(), key.clone())])),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+
+            // Merkle proof for non-existent leaf on known registry returns 404 "no such
+            // membership".
+            let resp = merkle_proof(
+                State(shared.clone()),
+                Path("0".to_string()),
+                Query(HashMap::from([("registry".to_string(), key)])),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        }
     }
 }

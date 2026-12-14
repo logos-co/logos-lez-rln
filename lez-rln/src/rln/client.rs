@@ -34,11 +34,14 @@ use wallet::{
 };
 
 use crate::{
-    fr_bytes::{bytes_le_to_fr, fr_to_bytes_le},
+    fr_bytes::{
+        FieldElement, FieldElementError, NonZeroFieldElement, fr_to_bytes_le, validate_commitment,
+        validate_field_element,
+    },
     rln::{
         CONFIG_SIZE, MEMBERSHIP_SIZE, Message, ProgramIds, config_seed,
         deploy_keys::{DeployKeys, ProgramRole, account_of},
-        derive_config_account, derive_membership_account, membership_seed,
+        derive_config_account, derive_membership_account_for, membership_seed_for,
         program_ids::{KnownProgramIds, hex_id, known_program_ids, save_program_ids},
     },
 };
@@ -241,8 +244,10 @@ fn config_actor(programs: &ProgramIds, tree_id: &[u8; 32]) -> Actor {
 }
 
 fn membership_actor(programs: &ProgramIds, tree_id: &[u8; 32], id_commitment: &[u8; 32]) -> Actor {
+    let commitment =
+        validate_commitment(id_commitment).unwrap_or_else(|e| panic!("invalid id_commitment: {e}"));
     Actor::new(
-        derive_membership_account(&programs.registration, tree_id, id_commitment),
+        derive_membership_account_for(&programs.registration, tree_id, commitment),
         programs.registration,
     )
 }
@@ -469,9 +474,31 @@ pub fn rate_commitment_from_fr(id_commitment_fr: &Fr, rate_limit: u64) -> [u8; 3
 
 /// The leaf a membership occupies, from its byte-encoded `id_commitment`.
 pub fn registration_leaf(id_commitment: &[u8; 32], rate_limit: u64) -> [u8; 32] {
-    let id_commitment_fr =
-        bytes_le_to_fr(id_commitment).expect("id_commitment is not a valid BN254 field element");
+    let id_commitment_fr = validate_commitment(id_commitment)
+        .unwrap_or_else(|e| panic!("invalid id_commitment: {e}"))
+        .to_fr();
     rate_commitment_from_fr(&id_commitment_fr, rate_limit)
+}
+
+/// Validates a client-supplied `id_commitment` for registration, extend, or erase
+/// (canonical BN254 `Fr`, non-zero), matching the guest's `validate_field_element`
+/// and non-zero checks.
+pub fn validate_register_commitment(
+    id_commitment: &[u8; 32],
+) -> Result<NonZeroFieldElement, FieldElementError> {
+    validate_commitment(id_commitment)
+}
+
+/// Validates client-supplied `Slash` inputs (`identity_secret` in canonical BN254 `Fr`,
+/// `id_commitment` non-zero canonical BN254 `Fr`), matching the guest's checks before
+/// deriving the membership PDA or submitting a transaction.
+pub fn validate_slash_inputs(
+    identity_secret: &[u8; 32],
+    id_commitment: &[u8; 32],
+) -> Result<(FieldElement, NonZeroFieldElement), FieldElementError> {
+    let secret = validate_field_element(identity_secret)?;
+    let commitment = validate_commitment(id_commitment)?;
+    Ok((secret, commitment))
 }
 
 /// Outputs of `create_identity`: the RLN identity plus its leaf (rate commitment).
@@ -1305,11 +1332,11 @@ fn config_mention(programs: &ProgramIds, tree_id: &[u8; 32]) -> AccountMention {
 fn membership_mention(
     programs: &ProgramIds,
     tree_id: &[u8; 32],
-    id_commitment: &[u8; 32],
+    id_commitment: NonZeroFieldElement,
 ) -> AccountMention {
     pda_mention(
         programs.registration,
-        membership_seed(tree_id, id_commitment),
+        membership_seed_for(tree_id, id_commitment),
         programs.registration,
     )
 }
@@ -1481,7 +1508,8 @@ pub async fn register_identity(
     payer_id: &AccountId,
     rate_limit: u64,
 ) -> Option<u64> {
-    bytes_le_to_fr(id_commitment).expect("id_commitment is not a valid BN254 field element");
+    let commitment = validate_register_commitment(id_commitment)
+        .unwrap_or_else(|e| panic!("register: invalid id_commitment: {e}"));
 
     // Pre-flight reads side by side; chain time last, since the validity
     // window starts there.
@@ -1517,7 +1545,7 @@ pub async fn register_identity(
         accounts: vec![
             config_mention(programs, tree_id),
             // Written for the first time here.
-            membership_mention(programs, tree_id, id_commitment),
+            membership_mention(programs, tree_id, commitment),
             AccountIdentity::Public(*payer_id).balance(),
             AccountIdentity::PublicNoSign(treasury).balance(),
         ],
@@ -1568,8 +1596,8 @@ pub async fn extend_membership(
     id_commitment: &[u8; 32],
     payer_id: &AccountId,
 ) -> common::HashType {
-    crate::fr_bytes::bytes_le_to_fr(id_commitment)
-        .expect("id_commitment is not a valid BN254 field element");
+    let commitment = validate_register_commitment(id_commitment)
+        .unwrap_or_else(|e| panic!("extend: invalid id_commitment: {e}"));
 
     let (config, membership) = tokio::join!(
         read_config(wallet_core, programs, tree_id),
@@ -1604,7 +1632,7 @@ pub async fn extend_membership(
             now_ms,
         },
         accounts: vec![
-            membership_mention(programs, tree_id, id_commitment),
+            membership_mention(programs, tree_id, commitment),
             config_mention(programs, tree_id),
             AccountIdentity::Public(*payer_id).balance(),
             AccountIdentity::PublicNoSign(treasury).balance(),
@@ -1634,7 +1662,8 @@ pub async fn erase_membership(
     id_commitment: &[u8; 32],
     holder_id: &AccountId,
 ) -> common::HashType {
-    bytes_le_to_fr(id_commitment).expect("id_commitment is not a valid BN254 field element");
+    let commitment = validate_register_commitment(id_commitment)
+        .unwrap_or_else(|e| panic!("erase: invalid id_commitment: {e}"));
 
     let membership = read_membership(wallet_core, programs, tree_id, id_commitment)
         .await
@@ -1660,7 +1689,7 @@ pub async fn erase_membership(
             now_ms,
         },
         accounts: vec![
-            membership_mention(programs, tree_id, id_commitment),
+            membership_mention(programs, tree_id, commitment),
             config_mention(programs, tree_id),
             // Nothing is debited: the holder's native actor is declared a
             // signer so the root call holds the grant the program asks for.
@@ -1689,7 +1718,8 @@ pub async fn slash_membership(
     id_commitment: &[u8; 32],
     fee_payer_id: &AccountId,
 ) -> common::HashType {
-    bytes_le_to_fr(identity_secret).expect("identity_secret is not a valid BN254 field element");
+    let (_, commitment) = validate_slash_inputs(identity_secret, id_commitment)
+        .unwrap_or_else(|e| panic!("slash: invalid field input: {e}"));
 
     read_membership(wallet_core, programs, tree_id, id_commitment)
         .await
@@ -1703,7 +1733,7 @@ pub async fn slash_membership(
             identity_secret: *identity_secret,
         },
         accounts: vec![
-            membership_mention(programs, tree_id, id_commitment),
+            membership_mention(programs, tree_id, commitment),
             config_mention(programs, tree_id),
         ],
     };
@@ -1860,5 +1890,59 @@ mod tests {
     #[test]
     fn bytes_that_are_not_a_program_binary_are_refused() {
         assert!(deploy_segment_count(b"garbage").is_err());
+    }
+
+    #[test]
+    fn client_validators_accept_boundary_and_reject_invalid_field_inputs() {
+        let modulus_le: [u8; 32] = [
+            0x01, 0x00, 0x00, 0xf0, 0x93, 0xf5, 0xe1, 0x43, 0x91, 0x70, 0xb9, 0x79, 0x48, 0xe8,
+            0x33, 0x28, 0x5d, 0x58, 0x81, 0x81, 0xb6, 0x45, 0x50, 0xb8, 0x29, 0xa0, 0x31, 0xe1,
+            0x72, 0x4e, 0x64, 0x30,
+        ];
+        let mut max_valid = modulus_le;
+        max_valid[0] = 0x00; // modulus - 1
+
+        // Register / extend / erase commitment validation.
+        assert!(validate_register_commitment(&max_valid).is_ok());
+        assert_eq!(
+            validate_register_commitment(&[0u8; 32]),
+            Err(FieldElementError::Zero)
+        );
+        assert_eq!(
+            validate_register_commitment(&modulus_le),
+            Err(FieldElementError::OutOfField)
+        );
+        assert_eq!(
+            validate_register_commitment(&[0xff; 32]),
+            Err(FieldElementError::OutOfField)
+        );
+
+        // Slash validates both identity_secret (< modulus) and id_commitment (0 < c < modulus).
+        assert!(validate_slash_inputs(&[0u8; 32], &max_valid).is_ok());
+        assert!(validate_slash_inputs(&max_valid, &[1u8; 32]).is_ok());
+        assert_eq!(
+            validate_slash_inputs(&modulus_le, &[1u8; 32]),
+            Err(FieldElementError::OutOfField)
+        );
+        assert_eq!(
+            validate_slash_inputs(&[1u8; 32], &[0u8; 32]),
+            Err(FieldElementError::Zero)
+        );
+        assert_eq!(
+            validate_slash_inputs(&[1u8; 32], &modulus_le),
+            Err(FieldElementError::OutOfField)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid id_commitment")]
+    fn registration_leaf_rejects_zero_commitment() {
+        let _ = registration_leaf(&[0u8; 32], 100);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid id_commitment")]
+    fn registration_leaf_rejects_out_of_field_commitment() {
+        let _ = registration_leaf(&[0xff; 32], 100);
     }
 }
