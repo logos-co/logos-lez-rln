@@ -1650,34 +1650,19 @@ pub async fn extend_membership(
 
 /// Erase an expired membership, returning its rate limit to the pool.
 ///
-/// Erasing is the holder's alone: `holder_id` must be the account that paid
-/// for the registration, and the wallet must hold its key, since it signs and
-/// pays the fee. An erase by any other account is refused here, before
-/// anything is sent; a membership not yet expired is refused by the guest.
-/// Readers that expire leaves have already removed its leaf.
+/// Permissionless once expired: any funded `payer_id` in the wallet can pay
+/// the transaction fee to reclaim the rate limit; a membership not yet expired
+/// is refused by the guest. Readers that expire leaves have already removed
+/// its leaf.
 pub async fn erase_membership(
     wallet_core: &mut Wallet,
     programs: &ProgramIds,
     tree_id: &[u8; 32],
     id_commitment: &[u8; 32],
-    holder_id: &AccountId,
+    payer_id: &AccountId,
 ) -> common::HashType {
     let commitment = validate_register_commitment(id_commitment)
         .unwrap_or_else(|e| panic!("erase: invalid id_commitment: {e}"));
-
-    let membership = read_membership(wallet_core, programs, tree_id, id_commitment)
-        .await
-        .expect("erase: no membership for this id_commitment");
-    let holder = AccountId::new(membership.holder);
-    assert!(
-        holder == *holder_id,
-        "erase: the membership's holder is {holder}, and only the holder may erase it; the \
-         caller is {holder_id}"
-    );
-    assert!(
-        wallet_core.get_account_initial_key(holder).is_some(),
-        "erase: the holder {holder} is not in this wallet, and Erase is signed by it"
-    );
 
     // Erase pays no price, only the fee.
     let (max_fee, _) = quoted_fee_reserve(wallet_core, "erase").await;
@@ -1691,15 +1676,12 @@ pub async fn erase_membership(
         accounts: vec![
             membership_mention(programs, tree_id, commitment),
             config_mention(programs, tree_id),
-            // Nothing is debited: the holder's native actor is declared a
-            // signer so the root call holds the grant the program asks for.
-            AccountIdentity::Public(holder).balance(),
         ],
     };
     send_metered_tx(
         wallet_core,
         plan,
-        holder,
+        *payer_id,
         max_fee,
         "Failed to erase membership",
     )
