@@ -37,6 +37,7 @@ pub const MEMBERSHIP_OFFSET_GRACE_PERIOD_START_TIMESTAMP: usize = 40;
 pub const MEMBERSHIP_OFFSET_ACTIVE_DURATION: usize = 48;
 pub const MEMBERSHIP_OFFSET_GRACE_PERIOD_DURATION: usize = 52;
 pub const MEMBERSHIP_OFFSET_LEAF_INDEX: usize = 56;
+pub const MEMBERSHIP_OFFSET_HOLDER: usize = 64;
 pub const MEMBERSHIP_SIZE: usize = rln_layouts::state::MEMBERSHIP_STATE_SIZE;
 
 #[cfg(test)]
@@ -105,6 +106,7 @@ mod tests {
             active_duration_sec: 0x0506,
             grace_period_duration_sec: 0x0708,
             leaf_index: 0x090A,
+            holder: [0x66; 32],
         };
         let b = borsh::to_vec(&membership).expect("MembershipState serializes");
         let u64_at = |off: usize| u64::from_le_bytes(b[off..off + 8].try_into().unwrap());
@@ -127,6 +129,10 @@ mod tests {
         assert_eq!(u32_at(MEMBERSHIP_OFFSET_ACTIVE_DURATION), 0x0506);
         assert_eq!(u32_at(MEMBERSHIP_OFFSET_GRACE_PERIOD_DURATION), 0x0708);
         assert_eq!(u64_at(MEMBERSHIP_OFFSET_LEAF_INDEX), 0x090A);
-        assert_eq!(MEMBERSHIP_OFFSET_LEAF_INDEX + 8, MEMBERSHIP_SIZE);
+        assert_eq!(
+            &b[MEMBERSHIP_OFFSET_HOLDER..MEMBERSHIP_OFFSET_HOLDER + 32],
+            &[0x66; 32]
+        );
+        assert_eq!(MEMBERSHIP_OFFSET_HOLDER + 32, MEMBERSHIP_SIZE);
     }
 }

@@ -9,24 +9,26 @@
 //! optional `0x`: `register_member`'s `ID_COMMITMENT`. The program accepts an
 //! Erase only once the membership has expired (`now_ms >= expiry`, the end of
 //! the grace period), clears the membership and returns its rate limit to the
-//! pool. Readers remove the leaf at expiry. Any funded account may erase; the
-//! payer pays only the fee.
+//! pool. Readers remove the leaf at expiry. Only the membership's holder, the
+//! account that paid for its registration, may erase it: the holder signs the
+//! transaction and pays only the fee.
 //!
 //! Environment, as for `register_member`:
-//! - `LEE_WALLET_HOME_DIR`: `wallet_config.json` names the sequencer, the storage holds the payer's
-//!   key; `LEE_WALLET_PASSWORD` if it is sealed;
+//! - `LEE_WALLET_HOME_DIR`: `wallet_config.json` names the sequencer, the storage holds the
+//!   holder's key; `LEE_WALLET_PASSWORD` if it is sealed;
 //! - `LEZ_RLN_TREE_ID_HEX`, or `LEZ_RLN_REGISTRY_OWNER` (and `LEZ_RLN_TREE_LABEL`): the registry;
 //! - `LEZ_RLN_REGISTRATION_PROGRAM_ID`, else the `~/.logos-lez-rln/programs_<tree>.json` that
 //!   `run_setup` writes;
-//! - `LEZ_RLN_PAYER`: a funded account whose key the wallet holds;
+//! - `LEZ_RLN_PAYER`: the membership's holder, funded, whose key the wallet holds;
 //! - `LEZ_RLN_ACCOUNT_WAIT_ATTEMPTS`: 500 ms polls for the effect (default 360);
 //!   `LEZ_RLN_GAS_LIMIT`: the declared gas (default 10M).
 //!
 //! On success prints `CONFIG_ACCOUNT`, `TX_HASH`, the erased membership's
 //! `LEAF_INDEX` and `RATE_LIMIT`, and `MEMBERSHIP=removed`, one `KEY=value` per
-//! line. Exit 1 when there is no such membership, or the transaction reverts
-//! (fee charged, no effect), is not in a block in time, or leaves the
-//! membership in place; exit 2 on bad arguments or environment.
+//! line. Exit 1 when there is no such membership, `LEZ_RLN_PAYER` is not its
+//! holder (nothing is sent), or the transaction reverts (fee charged, no
+//! effect), is not in a block in time, or leaves the membership in place;
+//! exit 2 on bad arguments or environment.
 
 use logos_lez_rln::{
     fr_bytes::field_bytes_from_hex,
@@ -38,6 +40,7 @@ use logos_lez_rln::{
         derive_config_account, program_ids_or_exit,
     },
 };
+use nssa::AccountId;
 
 const USAGE: &str = "usage: erase_member --id-commitment <64 hex>";
 
@@ -94,6 +97,13 @@ async fn main() {
                 hex::encode(tree_id)
             ))
         });
+    let holder = AccountId::new(before.holder);
+    if holder != payer {
+        fail(&format!(
+            "the membership's holder is {holder}, and only the holder may erase it; \
+             LEZ_RLN_PAYER names {payer}"
+        ));
+    }
 
     let hash = erase_membership(
         &mut wallet_core,

@@ -10,6 +10,10 @@
 //! session's cycles next to the whole-transaction count lee's own metering
 //! reports for the same transaction.
 //!
+//! The same framing delivers what the in-process chain cannot be made to
+//! send: an entry message from another program's actor (a chained call),
+//! which the guest must refuse (`a_chained_entry_message_is_refused`).
+//!
 //! Run:
 //! ```bash
 //! RISC0_DEV_MODE=1 cargo test --release --features rc5-state-tests \
@@ -48,20 +52,26 @@ mod tests {
         )])
     }
 
-    /// One zkVM session delivering `input`, under the session limit.
-    fn session(program: &Program, input: &ReceiveInput) -> (u64, Transition) {
+    /// One zkVM session delivering `input`, under the session limit; `Err`
+    /// when the guest traps or exceeds the limit.
+    fn try_session(program: &Program, input: &ReceiveInput) -> Result<(u64, Transition), String> {
         let mut builder = ExecutorEnv::builder();
         builder.session_limit(Some(DEFAULT_PUBLIC_CYCLE_BUDGET.min(SESSION_LIMIT)));
         Program::write_receive_input(input, &mut builder).expect("frame receive input");
         let env = builder.build().expect("build executor env");
         let info = default_executor()
             .execute(env, program.elf())
-            .expect("guest trapped or exceeded the session limit");
+            .map_err(|e| format!("{e:#}"))?;
         let payload = nssa_core::from_frame(&info.journal.bytes).expect("framed journal");
-        (
+        Ok((
             info.cycles(),
             borsh::from_slice(payload).expect("journal decodes as Transition"),
-        )
+        ))
+    }
+
+    /// One zkVM session delivering `input`, which the guest must handle.
+    fn session(program: &Program, input: &ReceiveInput) -> (u64, Transition) {
+        try_session(program, input).expect("guest trapped or exceeded the session limit")
     }
 
     /// Actor states keyed by actor, seeded from a state.
@@ -153,16 +163,12 @@ mod tests {
         .cycles
     }
 
-    /// Replay `tx` session by session, print the table, and check it against
-    /// lee's whole-transaction count.
-    fn measure(label: &str, setup: &TestSetup, tx: &PublicTransaction) -> Vec<(String, u64)> {
-        let programs = programs();
-        let mut states = states_of(setup, tx);
+    /// The grants the root call of `tx` holds: one over every actor declared
+    /// `Signer` whose account signs.
+    fn root_grants(tx: &PublicTransaction) -> BTreeSet<Actor> {
         let message = tx.message();
         let context = &message.public_context;
-        // The root holds a grant over every actor declared `Signer` whose
-        // account signs.
-        let root_grants = context
+        context
             .actors
             .iter()
             .filter(|(actor, authority)| {
@@ -170,7 +176,15 @@ mod tests {
                     && context.authorized_accounts.contains(&actor.account_id)
             })
             .map(|(actor, _)| *actor)
-            .collect();
+            .collect()
+    }
+
+    /// Replay `tx` session by session, print the table, and check it against
+    /// lee's whole-transaction count.
+    fn measure(label: &str, setup: &TestSetup, tx: &PublicTransaction) -> Vec<(String, u64)> {
+        let programs = programs();
+        let mut states = states_of(setup, tx);
+        let message = tx.message();
         let root = &message.execution.root;
         let mut log = Vec::new();
         deliver(
@@ -178,7 +192,7 @@ mod tests {
             &mut states,
             root.to,
             None,
-            root_grants,
+            root_grants(tx),
             root.message.clone(),
             &mut log,
         );
@@ -269,9 +283,77 @@ mod tests {
         let (_, idc) = slashable();
         register(&mut setup, idc, 100);
         setup.now_ms = GENESIS_TIMESTAMP_MS + ACTIVE_MS + GRACE_MS + 1;
-        let tx = erase_tx(&setup.state, erase_msg(&setup, idc));
+        let tx = erase_tx(&setup.state, &[&setup.payer_key], erase_msg(&setup, idc));
         let log = measure("Erase", &setup, &tx);
         assert_eq!(log.len(), 2, "membership, config");
+    }
+
+    /// `Register`, `Slash`, `Extend` and `Erase` are accepted as the root
+    /// call of a transaction only. The in-process chain cannot send them any
+    /// other way: a chained call takes a second deployed program to send it,
+    /// and this repository builds one guest. So each message is delivered to
+    /// the guest directly, framed as lee frames a delivery: once as its
+    /// transaction's root, which the guest handles, and once with the same
+    /// receiver, grants, state and bytes but from another program's actor,
+    /// which it refuses.
+    #[test]
+    fn a_chained_entry_message_is_refused() {
+        let mut setup: TestSetup = setup().expect("guest .bin staged");
+        let (secret, idc) = slashable();
+        let programs = programs();
+        let program = &programs[&REG_ID];
+        let caller = Actor::new(AccountId::new([0xCA; 32]), AccountId::new([0xCB; 32]));
+
+        let check = |label: &str, setup: &TestSetup, tx: &PublicTransaction| {
+            let message = tx.message();
+            let root = &message.execution.root;
+            let as_root = ReceiveInput {
+                receiver: root.to,
+                from: None,
+                grants: root_grants(tx),
+                pre_state: states_of(setup, tx).remove(&root.to).unwrap_or_default(),
+                message: root.message.clone(),
+            };
+            if let Err(e) = try_session(program, &as_root) {
+                panic!("{label}: the guest must handle the root call: {e}");
+            }
+            let chained = ReceiveInput {
+                from: Some(caller),
+                ..as_root
+            };
+            match try_session(program, &chained) {
+                Err(e) => println!("{label} from another program: {e}"),
+                Ok(_) => panic!("{label}: the guest handled a chained call"),
+            }
+        };
+
+        check(
+            "Register",
+            &setup,
+            &register_tx(&setup, register_msg(&setup, idc, 100)),
+        );
+        register(&mut setup, idc, 100);
+        check(
+            "Slash",
+            &setup,
+            &slash_tx(&setup.state, slash_msg(secret, idc)),
+        );
+        setup.now_ms = GENESIS_TIMESTAMP_MS + ACTIVE_MS + 1;
+        check(
+            "Extend",
+            &setup,
+            &extend_tx(
+                &setup,
+                &setup.payer_key,
+                extend_msg(&setup, &setup.payer_id, idc),
+            ),
+        );
+        setup.now_ms = GENESIS_TIMESTAMP_MS + ACTIVE_MS + GRACE_MS + 1;
+        check(
+            "Erase",
+            &setup,
+            &erase_tx(&setup.state, &[&setup.payer_key], erase_msg(&setup, idc)),
+        );
     }
 
     /// The deploy path uploads only the user ELF and re-attaches the
