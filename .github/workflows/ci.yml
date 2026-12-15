@@ -5,15 +5,28 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  workflow-lint:
+    name: Workflow Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Verify workflow SHA pins and token isolation
+        run: python3 tools/check-workflows.py
+
   fmt-rs:
     name: Rust Format
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       # Pinned nightly: rustfmt.toml uses unstable options (needs nightly), and an
       # unpinned `nightly` drifts formatting rules between runs. Bump deliberately.
@@ -30,25 +43,26 @@ jobs:
     name: Lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: "1.94.0"
+          toolchain: "1.98.1"
           components: clippy
 
       - name: Install pinned nightly clippy (guest deps use #![feature])
         run: rustup toolchain install nightly-2025-12-15 --profile minimal --component clippy
 
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             lez-rln/target
             lez-rln/methods/guest/target
+            tools/check-membership/target
           key: ${{ runner.os }}-cargo-lint-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-lint-
@@ -61,49 +75,52 @@ jobs:
             exit 1
           fi
 
-      # No `-- -D warnings`: the graduated [workspace.lints] levels are the gate
-      # (deny-level lints fail the build; style stays `warn` and is informational
-      # during the Phase A rollout). Promote to `-D warnings` once the style
-      # backlog + Phase B lints are cleared.
       - name: Clippy (host workspace)
-        run: cargo clippy --manifest-path lez-rln/Cargo.toml --workspace --all-targets
+        run: cargo clippy --manifest-path lez-rln/Cargo.toml --workspace --all-targets -- -D warnings
 
       # Guest deps (rust-poseidon-bn254-pure) use #![feature], so guest lint/test
       # run on nightly. Pinned: a rolling nightly stabilized the features the dep
       # gates on, breaking its compilation. Bump deliberately (keep synced w/ fmt).
       - name: Clippy (guest workspace)
-        run: cargo +nightly-2025-12-15 clippy --manifest-path lez-rln/methods/guest/Cargo.toml --all-targets
+        run: cargo +nightly-2025-12-15 clippy --manifest-path lez-rln/methods/guest/Cargo.toml --all-targets -- -D warnings
+
+      - name: Clippy (check-membership)
+        run: cargo clippy --manifest-path tools/check-membership/Cargo.toml --all-targets -- -D warnings
 
   unit-tests:
     name: Unit Tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: "1.94.0"
+          toolchain: "1.98.1"
 
       - name: Install pinned nightly (for guest unit tests)
         run: rustup toolchain install nightly-2025-12-15 --profile minimal
 
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             lez-rln/target
             lez-rln/methods/guest/target
+            tools/check-membership/target
           key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-test-
 
-      - name: Host unit tests (fast, no zkVM)
-        run: cargo test --manifest-path lez-rln/Cargo.toml --lib -- --skip state_tests
+      - name: Host workspace tests (fast, no zkVM)
+        run: cargo test --manifest-path lez-rln/Cargo.toml --workspace --all-targets -- --skip state_tests
         env:
           RISC0_DEV_MODE: 1
+
+      - name: Standalone check-membership tests
+        run: cargo test --manifest-path tools/check-membership/Cargo.toml
 
       - name: Guest unit tests
         run: cargo +nightly-2025-12-15 test --manifest-path lez-rln/methods/guest/Cargo.toml
@@ -115,16 +132,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: ./.github/actions/install-risc0
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: "1.94.0"
+          toolchain: "1.98.1"
 
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.cargo/registry

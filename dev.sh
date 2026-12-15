@@ -15,7 +15,11 @@ LEZ_REPO="https://github.com/logos-blockchain/logos-execution-zone.git"
 # lives in SEQ_HOME, the sequencer's home, so several sequencers can run from
 # one source tree on different ports.
 SEQ_SRC="${LEZ_RLN_SEQUENCER_SRC:-${XDG_CACHE_HOME:-$HOME/.cache}/logos-lez-rln/sequencer-src-$LEZ_REF}"
-PORT="${LEZ_RLN_PORT:-3040}"
+PORT="${LEZ_RLN_PORT:-3140}"
+if [ "$PORT" = "3040" ] && [ "${ALLOW_PORT_3040:-0}" != "1" ]; then
+  echo "Error: port 3040 is reserved and refused by default (use default 3140 or another port, or set ALLOW_PORT_3040=1 to override)." >&2
+  exit 1
+fi
 METRICS_ADDR="${LEZ_RLN_METRICS_ADDR:-127.0.0.1:$((PORT + 6060))}"
 SEQ_HOME="${LEZ_RLN_SEQUENCER_HOME:-$SEQ_SRC/../home-$PORT}"
 # The bedrock funding key `setup` records. Standalone mode mocks bedrock, so

@@ -48,7 +48,7 @@
           # Standalone membership verifier (tools/check-membership): a small
           # rln-layouts-only crate, built with the repo's pinned toolchain and
           # wrapped so `curl` (its sequencer transport) is on PATH.
-          rust = pkgs.rust-bin.stable."1.94.0".minimal;
+          rust = pkgs.rust-bin.stable."1.98.1".minimal;
           checkMembership =
             (pkgs.makeRustPlatform { cargo = rust; rustc = rust; }).buildRustPackage {
               pname = "check-membership";

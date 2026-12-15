@@ -16,11 +16,15 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PORT="${LEZ_RLN_PORT:-3140}"
+if [ "$PORT" = "3040" ] && [ "${ALLOW_PORT_3040:-0}" != "1" ]; then
+  echo "Error: port 3040 is reserved and refused by default (use default 3140 or another port, or set ALLOW_PORT_3040=1 to override)." >&2
+  exit 1
+fi
 GUEST_BIN="${LEZ_RLN_GUEST_DIR:-$REPO/lez-rln/methods/guest/target/riscv32im-risc0-zkvm-elf/docker}/rln_registration.bin"
 [ -s "$GUEST_BIN" ] || { echo "error: no guest binary at $GUEST_BIN; build it, or set LEZ_RLN_GUEST_DIR" >&2; exit 1; }
 E2E="$REPO/dev/e2e"
 SEQ_LOG="$E2E/sequencer.log"
-PORT="${LEZ_RLN_PORT:-3040}"
 export LEZ_RLN_PORT="$PORT"
 # The sequencer's home is wiped on every start, so it is this run's own.
 export LEZ_RLN_SEQUENCER_HOME="${LEZ_RLN_SEQUENCER_HOME:-$E2E/sequencer-home}"

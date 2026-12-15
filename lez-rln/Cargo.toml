@@ -89,6 +89,7 @@ path = "src/bin/account_balance.rs"
 
 [dev-dependencies]
 nssa = { package = "lee", git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1", features = ["test-utils"] }
+proptest = { workspace = true }
 # Cycle harness (src/cycle_harness.rs) drives the guest through the same
 # risc0 executor the sequencer uses, to measure per-execution user cycles
 # against the 2^25 session cap. Pinned to the version nssa already resolves.
@@ -97,6 +98,7 @@ nssa = { package = "lee", git = "https://github.com/logos-blockchain/logos-execu
 risc0-zkvm = { version = "=3.1.0", default-features = false, features = ["client"] }
 
 [workspace.dependencies]
+proptest = { version = "1.11", default-features = false, features = ["std"] }
 rln-layouts = { path = "rln-layouts", default-features = false }
 
 # Phase A lint policy: low-churn structural hygiene + correctness. Mirrored into

@@ -20,7 +20,7 @@
 //!   cycle_harness -- --nocapture
 //! ```
 //! `execute()` never proves, so dev mode is optional. The `.bin` must be
-//! staged (see `lez-rln/CLAUDE.md`); if it is absent the tests fail.
+//! staged (see `README.md`); if it is absent the tests fail.
 
 #[cfg(all(test, feature = "rc5-state-tests"))]
 mod tests {

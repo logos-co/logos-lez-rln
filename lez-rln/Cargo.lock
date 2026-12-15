@@ -4945,6 +4945,7 @@ dependencies = [
  "lee_core",
  "program_loader_core",
  "programs",
+ "proptest",
  "rand_chacha 0.3.1",
  "risc0-binfmt",
  "risc0-zkos-v1compat",
@@ -6040,6 +6041,7 @@ dependencies = [
  "rand 0.9.5",
  "rand_chacha 0.9.0",
  "rand_xorshift",
+ "regex-syntax",
  "unarray",
 ]
 
@@ -6759,6 +6761,7 @@ name = "rln-layouts"
 version = "0.2.0"
 dependencies = [
  "borsh",
+ "proptest",
  "serde",
  "sha2 0.10.9",
 ]

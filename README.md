@@ -75,8 +75,7 @@ memberships with second-long durations so the two time-gated steps clear
 within a minute of chain time; expect it to take a few minutes. A guest built
 locally rather than in docker is named by `LEZ_RLN_GUEST_DIR` (its `release/`
 dir), which every tool reads `rln_registration.bin` from. On macOS the state tests need
-`DYLD_FRAMEWORK_PATH=/Library/Developer/CommandLineTools/Library/Frameworks`
-(see `lez-rln/CLAUDE.md`).
+`DYLD_FRAMEWORK_PATH=/Library/Developer/CommandLineTools/Library/Frameworks`.
 
 ### Run end-to-end against a sequencer
 

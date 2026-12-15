@@ -21,7 +21,7 @@
 //! events a transaction emitted, and a reader (`crate::zone::MembershipSet`)
 //! rebuilds the tree from them.
 //!
-//! Run (the suite is feature-gated; see `lez-rln/CLAUDE.md`):
+//! Run (the suite is feature-gated):
 //! ```bash
 //! RISC0_DEV_MODE=1 cargo test --release --features rc5-state-tests
 //! ```
@@ -629,9 +629,7 @@ pub(crate) mod fixtures {
 
 #[cfg(test)]
 mod tests {
-    use nssa::{
-        AccountId, Actor, PublicTransaction, V03State, error::LeeError, test_utils::TestSigner,
-    };
+    use nssa::{AccountId, Actor, PublicTransaction, V03State, error::LeeError};
     use rand_chacha::ChaCha20Rng;
     use rln::prelude::{Fr, Hasher, IdentityKeys, PoseidonHash, RLNWitnessInput, hash_to_field_le};
     use rln_layouts::{
