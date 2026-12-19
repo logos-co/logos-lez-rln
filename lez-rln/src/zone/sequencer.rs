@@ -60,6 +60,11 @@ pub struct BlockEvents {
     pub events: Vec<EventAt>,
 }
 
+struct RebuiltEvent {
+    event: RlnEvent,
+    identity_secret: Option<[u8; 32]>,
+}
+
 /// What a registry's later events depend on.
 #[derive(Debug, Clone)]
 struct Registry {
@@ -122,12 +127,13 @@ impl EventRebuilder {
             let at = |e: String| format!("block {block_id} tx {position}: {e}");
             let message: Message = borsh::from_slice(message)
                 .map_err(|e| at(format!("a successful root message does not decode: {e}")))?;
-            if let Some(event) = self.apply(&to.account_id, message).map_err(at)? {
+            if let Some(rebuilt) = self.apply(&to.account_id, message).map_err(at)? {
                 events.push(EventAt {
                     block_id,
                     tx_index: u32::try_from(position).expect("a block holds under 2^32 txs"),
                     tx_hash: tx.hash().0,
-                    event,
+                    event: rebuilt.event,
+                    identity_secret: rebuilt.identity_secret,
                 });
             }
         }
@@ -155,12 +161,13 @@ impl EventRebuilder {
         })
     }
 
-    /// The event of one successful root message sent to `receiver`'s actor.
+    /// The event of one successful root message sent to `receiver`'s actor, plus the revealed
+    /// `identity_secret` when the message is `Message::Slash`.
     fn apply(
         &mut self,
         receiver: &AccountId,
         message: Message,
-    ) -> Result<Option<RlnEvent>, String> {
+    ) -> Result<Option<RebuiltEvent>, String> {
         Ok(Some(match message {
             Message::Initialize {
                 tree_label,
@@ -209,13 +216,16 @@ impl EventRebuilder {
                 }
                 let leaf_index = registry.registered;
                 registry.registered += 1;
-                RlnEvent::Registered(Registered {
-                    tree_id,
-                    id_commitment,
-                    rate_limit,
-                    expiry_timestamp_ms: grace_start.saturating_add(registry.grace_ms),
-                    leaf_index,
-                })
+                RebuiltEvent {
+                    event: RlnEvent::Registered(Registered {
+                        tree_id,
+                        id_commitment,
+                        rate_limit,
+                        expiry_timestamp_ms: grace_start.saturating_add(registry.grace_ms),
+                        leaf_index,
+                    }),
+                    identity_secret: None,
+                }
             }
             Message::Extend {
                 tree_id,
@@ -228,22 +238,28 @@ impl EventRebuilder {
                 *grace_start = grace_start
                     .saturating_add(grace_ms)
                     .saturating_add(active_ms);
-                RlnEvent::Extended(Extended {
-                    tree_id,
-                    id_commitment,
-                    expiry_timestamp_ms: grace_start.saturating_add(grace_ms),
-                })
+                RebuiltEvent {
+                    event: RlnEvent::Extended(Extended {
+                        tree_id,
+                        id_commitment,
+                        expiry_timestamp_ms: grace_start.saturating_add(grace_ms),
+                    }),
+                    identity_secret: None,
+                }
             }
             Message::Slash {
                 tree_id,
                 id_commitment,
-                ..
+                identity_secret,
             } => {
                 self.close(&tree_id, &id_commitment, "Slash")?;
-                RlnEvent::Slashed(Slashed {
-                    tree_id,
-                    id_commitment,
-                })
+                RebuiltEvent {
+                    event: RlnEvent::Slashed(Slashed {
+                        tree_id,
+                        id_commitment,
+                    }),
+                    identity_secret: Some(identity_secret),
+                }
             }
             Message::Erase {
                 tree_id,
@@ -251,10 +267,13 @@ impl EventRebuilder {
                 ..
             } => {
                 self.close(&tree_id, &id_commitment, "Erase")?;
-                RlnEvent::Erased(Erased {
-                    tree_id,
-                    id_commitment,
-                })
+                RebuiltEvent {
+                    event: RlnEvent::Erased(Erased {
+                        tree_id,
+                        id_commitment,
+                    }),
+                    identity_secret: None,
+                }
             }
             Message::InitMembership { .. }
             | Message::Release { .. }
@@ -652,6 +671,7 @@ mod tests {
     #[test]
     fn a_slashed_commitment_registers_again_at_the_next_index() {
         let mut rebuilder = EventRebuilder::new(AccountId::new(PROGRAM));
+        let secret = [0x42; 32];
         let b = block(
             1,
             1_000,
@@ -662,7 +682,7 @@ mod tests {
                     member_message(Message::Slash {
                         tree_id: tree(1),
                         id_commitment: id(1),
-                        identity_secret: [0; 32],
+                        identity_secret: secret,
                     }),
                     true,
                 ),
@@ -677,7 +697,16 @@ mod tests {
                 ),
             ],
         );
-        let events = events(&mut rebuilder, &b);
+        let built = rebuilder.block(&b).unwrap();
+        assert_eq!(
+            built
+                .events
+                .iter()
+                .map(|e| e.identity_secret)
+                .collect::<Vec<_>>(),
+            vec![None, Some(secret), None, None]
+        );
+        let events: Vec<RlnEvent> = built.events.into_iter().map(|e| e.event).collect();
         assert_eq!(
             events,
             vec![

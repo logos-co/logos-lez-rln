@@ -97,6 +97,7 @@ pub async fn fetch_events(
                 event: decode_event(record.selector.0, &record.data).map_err(|e| {
                     format!("block {} tx {}: {e}", record.block_id, record.tx_index)
                 })?,
+                identity_secret: None,
             });
         }
         let Some(next) = end.checked_add(1) else {

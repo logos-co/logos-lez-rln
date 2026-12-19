@@ -12,6 +12,9 @@ pub struct EventAt {
     pub tx_index: u32,
     pub tx_hash: [u8; 32],
     pub event: RlnEvent,
+    /// Revealed identity secret from `Message::Slash` when rebuilt from block transactions;
+    /// `None` for non-slash events or indexer event streams that omit call arguments.
+    pub identity_secret: Option<[u8; 32]>,
 }
 
 /// Decode one event `program` emitted.
