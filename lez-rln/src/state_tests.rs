@@ -629,15 +629,16 @@ pub(crate) mod fixtures {
 
 #[cfg(test)]
 mod tests {
-    use nssa::{
-        AccountId, Actor, PublicTransaction, V03State, error::LeeError, test_utils::TestSigner,
-    };
+    use nssa::{AccountId, Actor, PublicTransaction, V03State, error::LeeError};
     use rand_chacha::ChaCha20Rng;
     use rln::prelude::{Fr, Hasher, IdentityKeys, PoseidonHash, RLNWitnessInput, hash_to_field_le};
     use rln_layouts::{
         CLOCK_CLAIM_TOLERANCE_MS, LEAF_CAPACITY, Message, config_seed,
         events::{Erased, Extended, Registered, RlnEvent, Slashed},
-        exit::{EXIT_MEMBERSHIP_EXISTS, EXIT_RATE_LIMIT_FULL, EXIT_TREE_FULL, exit_code_name},
+        exit::{
+            EXIT_MEMBERSHIP_EXISTS, EXIT_NOT_EXPIRED, EXIT_RATE_LIMIT_FULL, EXIT_TREE_FULL,
+            exit_code_name,
+        },
         label_seed, owner_tree_id,
     };
 
@@ -2638,10 +2639,10 @@ mod tests {
         ] {
             setup.now_ms = ts;
             let tx = erase_tx(&setup.state, &[&other_key], erase_msg(&setup, idc));
-            let result = setup.apply(&tx);
-            assert!(
-                matches!(result, Err(LeeError::ProgramExecutionFailed(_))),
-                "non-holder Erase during {what} must fail, got {result:?}"
+            assert_exit(
+                setup.apply(&tx),
+                EXIT_NOT_EXPIRED,
+                &format!("non-holder Erase during {what}"),
             );
             assert!(
                 membership(&setup.state, &idc).is_some(),

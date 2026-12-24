@@ -31,7 +31,7 @@
 //!   its root and keeps its shape (`zone::stub::corrupt_proof_path`).
 //!
 //! The state also holds `held` (requests held now), `settlement`, `poll_ms`
-//! and `served`: per route (`health`, `roots`, `merkle_proof`, `other`) and
+//! and `served`: per route (`health`, `roots`, `roots_history`, `merkle_proof`, `other`) and
 //! per outcome (`normal`, `error`, `silent`, `bad_path`), the requests
 //! answered since start. Faults never apply to `/stub/faults`.
 //!
@@ -416,6 +416,13 @@ async fn summary(State(shared): State<Shared>) -> Json<Value> {
     Json(json!({
         "api_version": 1,
         "registries": list,
+        "endpoints": [
+            "/",
+            "/roots/{window_size}?registry={registry}",
+            "/roots/history?registry={registry}&from_ms={from_ms}&to_ms={to_ms}",
+            "/merkle_proof/{leaf_index or id_commitment}?registry={registry}",
+            "/health"
+        ],
     }))
 }
 
@@ -426,6 +433,60 @@ async fn roots(
 ) -> Response {
     with_registry(&shared, query.get("registry").map(String::as_str), |tree| {
         Ok(tree.roots_json(window_size))
+    })
+}
+
+fn parse_history_params(
+    query: &HashMap<String, String>,
+) -> Result<(u64, u64, Option<usize>, Option<usize>), ErrorReply> {
+    let required_u64 = |key: &str| -> Result<u64, ErrorReply> {
+        let raw = query
+            .get(key)
+            .ok_or_else(|| (400, json!({ "error": format!("missing {key}") })))?;
+        raw.parse::<u64>()
+            .map_err(|_| (400, json!({ "error": format!("invalid {key}: {raw}") })))
+    };
+    let optional_usize = |key: &str| -> Result<Option<usize>, ErrorReply> {
+        query
+            .get(key)
+            .map(|raw| {
+                raw.parse::<usize>()
+                    .map_err(|_| (400, json!({ "error": format!("invalid {key}: {raw}") })))
+            })
+            .transpose()
+    };
+    Ok((
+        required_u64("from_ms")?,
+        required_u64("to_ms")?,
+        optional_usize("window")?,
+        optional_usize("limit")?,
+    ))
+}
+
+async fn roots_history(
+    State(shared): State<Shared>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let (from_ms, to_ms, window, limit) = match parse_history_params(&query) {
+        Ok(params) => params,
+        Err(err) => return reply(Err(err)),
+    };
+    with_registry(&shared, query.get("registry").map(String::as_str), |tree| {
+        tree.roots_history_json(from_ms, to_ms, window, limit)
+    })
+}
+
+async fn registry_roots_history(
+    State(shared): State<Shared>,
+    Path(registry): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let (from_ms, to_ms, window, limit) = match parse_history_params(&query) {
+        Ok(params) => params,
+        Err(err) => return reply(Err(err)),
+    };
+    with_registry(&shared, Some(&registry), |tree| {
+        tree.roots_history_json(from_ms, to_ms, window, limit)
     })
 }
 
@@ -607,6 +668,8 @@ impl Drop for Held<'_> {
 fn route_of(path: &str) -> &'static str {
     if path == "/health" {
         "health"
+    } else if path.contains("/roots/history") {
+        "roots_history"
     } else if path.contains("/roots/") {
         "roots"
     } else if path.contains("/merkle_proof/") {
@@ -796,8 +859,13 @@ fn zone_router(shared: Shared) -> Router {
     Router::new()
         .route("/", get(summary))
         .route("/health", get(|| async { "ok" }))
+        .route("/roots/history", get(roots_history))
         .route("/roots/{window_size}", get(roots))
         .route("/merkle_proof/{leaf}", get(merkle_proof))
+        .route(
+            "/registry/{registry}/roots/history",
+            get(registry_roots_history),
+        )
         .route(
             "/registry/{registry}/roots/{window_size}",
             get(registry_roots),
@@ -1046,5 +1114,66 @@ mod tests {
             .await;
             assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         }
+    }
+
+    #[tokio::test]
+    async fn roots_history_route_handles_params_errors_and_named_registries() {
+        let (shared, program, _, tree_b) = test_shared();
+        let config_b = derive_config_account(&program, &tree_b);
+
+        // Missing from_ms -> 400.
+        let resp = roots_history(
+            State(shared.clone()),
+            Query(HashMap::from([("to_ms".to_string(), "2000".to_string())])),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Inverted range (from_ms > to_ms) -> 400.
+        let resp = roots_history(
+            State(shared.clone()),
+            Query(HashMap::from([
+                ("from_ms".to_string(), "3000".to_string()),
+                ("to_ms".to_string(), "2000".to_string()),
+            ])),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Valid range by config PDA -> 200.
+        let resp = roots_history(
+            State(shared.clone()),
+            Query(HashMap::from([
+                ("registry".to_string(), hex_id(&config_b)),
+                ("from_ms".to_string(), "1000".to_string()),
+                ("to_ms".to_string(), "2000".to_string()),
+                ("window".to_string(), "5".to_string()),
+            ])),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // `/registry/{registry}/roots/history` path variant -> 200.
+        let resp = registry_roots_history(
+            State(shared),
+            Path(hex::encode(tree_b)),
+            Query(HashMap::from([
+                ("from_ms".to_string(), "1000".to_string()),
+                ("to_ms".to_string(), "2000".to_string()),
+            ])),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn route_of_tracks_roots_history_separately_from_roots() {
+        assert_eq!(route_of("/health"), "health");
+        assert_eq!(route_of("/roots/history"), "roots_history");
+        assert_eq!(route_of("/registry/0011/roots/history"), "roots_history");
+        assert_eq!(route_of("/roots/5"), "roots");
+        assert_eq!(route_of("/registry/0011/roots/5"), "roots");
+        assert_eq!(route_of("/merkle_proof/0"), "merkle_proof");
+        assert_eq!(route_of("/"), "other");
     }
 }

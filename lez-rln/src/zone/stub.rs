@@ -128,6 +128,8 @@ struct LeafRecord {
     registered_lez_tx_hash: [u8; 32],
     /// What ended the membership, in which block and by which transaction.
     ended: Option<(Ended, u64, [u8; 32])>,
+    /// Revealed identity secret when ended by `Slash`.
+    identity_secret: Option<[u8; 32]>,
 }
 
 /// A registry's membership durations, fixed at its `Initialize`: every
@@ -151,9 +153,19 @@ struct ChangeRecord {
 #[derive(Debug, Clone)]
 struct Batch {
     lez_block_id: u64,
+    timestamp_ms: u64,
     root: [u8; 32],
     changes: Vec<ChangeRecord>,
 }
+
+/// The default leading root window active at `from_ms` for `/roots/history`.
+pub const DEFAULT_HISTORY_WINDOW: usize = 5;
+
+/// The most roots `/roots/{window_size}` or `/roots/history` leading window serves.
+pub const MAX_ROOTS_WINDOW: usize = 100;
+
+/// The most roots `/roots/history` serves in one answer.
+pub const MAX_HISTORY_ROOTS: usize = 500;
 
 /// The LEZ block the tree has read up to; block 0 before any.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -275,9 +287,11 @@ impl ZoneTree {
                     registered_at_lez_block_id: lez_block_id,
                     registered_lez_tx_hash: at.tx_hash,
                     ended: None,
+                    identity_secret: None,
                 }),
                 RlnEvent::Slashed(_) => {
                     self.leaves[leaf_index].ended = Some((Ended::Slash, lez_block_id, at.tx_hash));
+                    self.leaves[leaf_index].identity_secret = at.identity_secret;
                 }
                 RlnEvent::Erased(_) => {
                     self.leaves[leaf_index].ended = Some((Ended::Erase, lez_block_id, at.tx_hash));
@@ -296,6 +310,7 @@ impl ZoneTree {
         if !changes.is_empty() {
             self.batches.push(Batch {
                 lez_block_id,
+                timestamp_ms,
                 root: self.set.root(),
                 changes,
             });
@@ -392,6 +407,187 @@ impl ZoneTree {
             })
             .collect();
         self.with_head(json!({ "depth": self.set.depth(), "roots": roots }))
+    }
+
+    /// `/roots/history`: canonical `adopted`/`finalized` roots covering
+    /// `[from_ms, to_ms]` plus the leading `window` prior valid roots active at
+    /// `from_ms` (truncated at any removal active before `from_ms`, while
+    /// preserving earlier roots on removals inside `[from_ms, to_ms]` and
+    /// ignoring removals after `to_ms`), newest first.
+    ///
+    /// # Errors
+    /// Returns HTTP 400 when `from_ms > to_ms`.
+    pub fn roots_history_json(
+        &self,
+        from_ms: u64,
+        to_ms: u64,
+        window: Option<usize>,
+        limit: Option<usize>,
+    ) -> Result<Value, ErrorReply> {
+        if from_ms > to_ms {
+            return Err(error(400, "from_ms must be less than or equal to to_ms"));
+        }
+        let window = window
+            .unwrap_or(DEFAULT_HISTORY_WINDOW)
+            .min(MAX_ROOTS_WINDOW);
+        let limit = limit.unwrap_or(MAX_HISTORY_ROOTS).min(MAX_HISTORY_ROOTS);
+
+        let mut runs: Vec<Vec<usize>> = Vec::new();
+        for (index, batch) in self.batches.iter().enumerate() {
+            if self.status(batch) == "pending" {
+                continue;
+            }
+            match runs.last_mut() {
+                Some(run) if self.batches[run[0]].root == batch.root => run.push(index),
+                _ => runs.push(vec![index]),
+            }
+        }
+
+        struct RunSummary {
+            root: [u8; 32],
+            from_lez_block_id: u64,
+            to_lez_block_id: u64,
+            from_timestamp_ms: u64,
+            to_timestamp_ms: u64,
+            has_removal: bool,
+            channel_status: &'static str,
+        }
+
+        let mut all: Vec<RunSummary> = runs
+            .iter()
+            .map(|run| {
+                let first = &self.batches[run[0]];
+                let last = &self.batches[run[run.len() - 1]];
+                let has_removal = first.changes.iter().any(|c| c.rate_commitment.is_none());
+                RunSummary {
+                    root: first.root,
+                    from_lez_block_id: first.lez_block_id,
+                    to_lez_block_id: last.lez_block_id,
+                    from_timestamp_ms: first.timestamp_ms,
+                    to_timestamp_ms: first.timestamp_ms,
+                    has_removal,
+                    channel_status: self.status(first),
+                }
+            })
+            .collect();
+        let n = all.len();
+        for i in 0..n {
+            let next_ts = if i + 1 < n {
+                all[i + 1].from_timestamp_ms
+            } else {
+                self.head.lez_timestamp_ms
+            };
+            all[i].to_timestamp_ms = all[i].from_timestamp_ms.max(next_ts);
+        }
+
+        let in_range: Vec<usize> = match (0..n)
+            .find(|&i| all[i].to_timestamp_ms >= from_ms && all[i].from_timestamp_ms <= to_ms)
+        {
+            Some(first) => {
+                let last = (first..n)
+                    .rfind(|&i| {
+                        all[i].to_timestamp_ms >= from_ms && all[i].from_timestamp_ms <= to_ms
+                    })
+                    .unwrap_or(first);
+                (first..=last).collect()
+            }
+            None => Vec::new(),
+        };
+
+        let mut leading: Vec<usize> = Vec::new();
+        if let Some(&first) = in_range.first() {
+            let active_before_from = all[first].from_timestamp_ms < from_ms;
+            if !(active_before_from && all[first].has_removal) {
+                let need = if active_before_from {
+                    window.saturating_sub(1)
+                } else {
+                    window
+                };
+                for p in (0..first).rev() {
+                    if leading.len() >= need {
+                        break;
+                    }
+                    leading.push(p);
+                    if all[p].has_removal {
+                        break;
+                    }
+                }
+            }
+        } else if let Some(last_before) = (0..n).rfind(|&i| all[i].to_timestamp_ms < from_ms) {
+            for p in (0..=last_before).rev() {
+                if leading.len() >= window {
+                    break;
+                }
+                leading.push(p);
+                if all[p].has_removal {
+                    break;
+                }
+            }
+        }
+        leading.reverse();
+
+        let mut selected_idx: Vec<usize> = leading.into_iter().chain(in_range).collect();
+        selected_idx.reverse();
+        if let Some(cut) = selected_idx
+            .iter()
+            .position(|&i| all[i].has_removal && all[i].from_timestamp_ms < from_ms)
+        {
+            selected_idx.truncate(cut + 1);
+        }
+        let truncated = selected_idx.len() > limit;
+        selected_idx.truncate(limit);
+
+        let slashed: Vec<Value> = selected_idx
+            .last()
+            .map(|&oldest| {
+                let oldest_block = all[oldest].to_lez_block_id;
+                self.set
+                    .members()
+                    .iter()
+                    .zip(&self.leaves)
+                    .filter_map(|(member, record)| match record.ended {
+                        Some((Ended::Slash, at_block, tx_hash)) if at_block > oldest_block => {
+                            Some(json!({
+                                "id_commitment": hex::encode(member.id_commitment),
+                                "identity_secret": record.identity_secret.map(hex::encode),
+                                "leaf_index": member.leaf_index,
+                                "lez_block_id": at_block,
+                                "lez_tx_hash": hex::encode(tx_hash),
+                            }))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let roots: Vec<Value> = selected_idx
+            .into_iter()
+            .map(|i| {
+                let r = &all[i];
+                json!({
+                    "root": hex::encode(r.root),
+                    "from_lez_block_id": r.from_lez_block_id,
+                    "to_lez_block_id": r.to_lez_block_id,
+                    "from_timestamp_ms": r.from_timestamp_ms,
+                    "to_timestamp_ms": r.to_timestamp_ms,
+                    "has_removal": r.has_removal,
+                    "channel_status": r.channel_status,
+                    "l1_slot": null,
+                })
+            })
+            .collect();
+
+        Ok(self.with_head(json!({
+            "tree_id": hex::encode(self.tree_id),
+            "depth": self.set.depth(),
+            "from_ms": from_ms,
+            "to_ms": to_ms,
+            "window": window,
+            "truncated": truncated,
+            "roots": roots,
+            "slashed": slashed,
+        })))
     }
 
     /// `/merkle_proof/{leaf}`: the membership at a leaf index (decimal) or
@@ -519,6 +715,20 @@ mod tests {
             tx_index: u32::from(tx),
             tx_hash: [tx; 32],
             event,
+            identity_secret: None,
+        }
+    }
+
+    fn at_slash(block_id: u64, tx: u8, id_commitment: [u8; 32], secret: [u8; 32]) -> EventAt {
+        EventAt {
+            block_id,
+            tx_index: u32::from(tx),
+            tx_hash: [tx; 32],
+            event: RlnEvent::Slashed(Slashed {
+                tree_id: TREE,
+                id_commitment,
+            }),
+            identity_secret: Some(secret),
         }
     }
 
@@ -989,5 +1199,174 @@ mod tests {
                 .iter()
                 .all(|b| b.as_u64().is_some_and(|b| b <= 1))
         );
+    }
+
+    #[test]
+    fn roots_history_matches_zone_range_window_removal_and_slashed_semantics() {
+        let mut t = zone().with_settlement(Settlement::new(1, 2).unwrap());
+        // Block 1 (t=1000): register leaf 0, 1, 2
+        t.apply_block(
+            1,
+            1_000,
+            &[
+                at(1, 1, registered(1, 0, 100_000)),
+                at(1, 2, registered(2, 1, 100_000)),
+                at(1, 3, registered(3, 2, 100_000)),
+            ],
+        )
+        .unwrap();
+        // Block 2 (t=2000): register leaf 3
+        t.apply_block(2, 2_000, &[at(2, 4, registered(4, 3, 100_000))])
+            .unwrap();
+        // Block 3 (t=3000): slash leaf 0
+        let secret0 = [0xA1; 32];
+        let secret1 = [0xB2; 32];
+        t.apply_block(3, 3_000, &[at_slash(3, 5, id(1), secret0)])
+            .unwrap();
+        // Block 4 (t=4000): register leaf 4
+        t.apply_block(4, 4_000, &[at(4, 6, registered(5, 4, 100_000))])
+            .unwrap();
+        // Block 5 (t=5000): slash leaf 1
+        t.apply_block(5, 5_000, &[at_slash(5, 7, id(2), secret1)])
+            .unwrap();
+        // Block 6 (t=6000): register leaf 5 (pending at head=6 because adopt_after=1)
+        t.apply_block(6, 6_000, &[at(6, 8, registered(6, 5, 100_000))])
+            .unwrap();
+
+        // 1. Inverted range -> 400.
+        assert_eq!(
+            t.roots_history_json(5_000, 4_000, None, None)
+                .unwrap_err()
+                .0,
+            400
+        );
+
+        // 2. [4200, 4800]: in-range is block 4 ([4000, 5000]); leading stops at removal in block 3
+        //    (blocks 1, 2 excluded); block 5 (after to_ms) ignored; block 6 is pending -> excluded.
+        //    `slashed` lists leaf 1 (slashed at block 5 > oldest returned block 3).
+        let r1 = t.roots_history_json(4_200, 4_800, Some(5), None).unwrap();
+        assert_eq!(r1["tree_id"], hex::encode(TREE));
+        assert_eq!(r1["depth"], t.set.depth());
+        assert_eq!(r1["truncated"], false);
+        let b1: Vec<u64> = r1["roots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["to_lez_block_id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(b1, vec![4, 3]);
+        assert_eq!(r1["roots"][0]["has_removal"], false);
+        assert_eq!(r1["roots"][0]["channel_status"], "finalized");
+        assert!(r1["roots"][0]["l1_slot"].is_null());
+        assert_eq!(r1["roots"][1]["has_removal"], true);
+        let slashed1 = r1["slashed"].as_array().unwrap();
+        assert_eq!(slashed1.len(), 1);
+        assert_eq!(slashed1[0]["leaf_index"], 1);
+        assert_eq!(slashed1[0]["lez_block_id"], 5);
+        assert_eq!(slashed1[0]["identity_secret"], hex::encode(secret1));
+
+        // 3. [4500, 5500]: removal at block 5 is INSIDE [from_ms, to_ms], so blocks 5, 4, 3 are
+        //    returned (block 5 is adopted at head=6 because age=1 < finalize_after=2).
+        let r2 = t.roots_history_json(4_500, 5_500, Some(5), None).unwrap();
+        let b2: Vec<u64> = r2["roots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["to_lez_block_id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(b2, vec![5, 4, 3]);
+        assert_eq!(r2["roots"][0]["channel_status"], "adopted");
+
+        // 4. [3200, 3800]: oldest in-range root (block 3) itself removes a leaf BEFORE from_ms ->
+        //    only block 3 is returned.
+        let r3 = t.roots_history_json(3_200, 3_800, Some(5), None).unwrap();
+        let b3: Vec<u64> = r3["roots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["to_lez_block_id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(b3, vec![3]);
+
+        // 5. `limit` caps response and sets `truncated: true`.
+        let r4 = t
+            .roots_history_json(4_500, 5_500, Some(5), Some(2))
+            .unwrap();
+        assert_eq!(r4["truncated"], true);
+        assert_eq!(r4["roots"].as_array().unwrap().len(), 2);
+    }
+
+    fn assert_check_roots_in_range_invariants(roots: &[Value], from_ms: u64) {
+        assert!(roots.len() <= MAX_HISTORY_ROOTS);
+        let zero = hex::encode([0u8; 32]);
+        for (i, r) in roots.iter().enumerate() {
+            assert_ne!(r["root"].as_str().unwrap(), zero);
+            let r_from = r["from_timestamp_ms"].as_u64().unwrap();
+            let r_to = r["to_timestamp_ms"].as_u64().unwrap();
+            assert!(
+                r_from <= r_to,
+                "inverted timestamps at {i}: {r_from} > {r_to}"
+            );
+            let r_root = r["root"].as_str().unwrap();
+            let r_block = r["to_lez_block_id"].as_u64().unwrap();
+            assert!(
+                !roots[..i].iter().any(|o| {
+                    o["root"].as_str().unwrap() == r_root
+                        && o["to_lez_block_id"].as_u64().unwrap() == r_block
+                }),
+                "duplicate root at {i}"
+            );
+            let has_removal = r["has_removal"].as_bool().unwrap();
+            assert!(
+                !(has_removal && r_from < from_ms && i + 1 < roots.len()),
+                "roots listed past index {i} which removes a leaf before from_ms={from_ms}"
+            );
+        }
+    }
+
+    #[test]
+    fn roots_history_clock_regression_with_removal_cutoff() {
+        let mut t = zone();
+        // Block 1 (t=5000): insert leaf 0 -> [5000, 5000]
+        t.apply_block(1, 5_000, &[at(1, 1, registered(1, 0, 100_000))])
+            .unwrap();
+        // Block 2 (t=4500, clock regression): slash leaf 0 -> [4500, 6000], has_removal=true
+        t.apply_block(2, 4_500, &[at_slash(2, 2, id(1), [0xC3; 32])])
+            .unwrap();
+        // Block 3 (t=6000): insert leaf 1 -> [6000, 6000]
+        t.apply_block(3, 6_000, &[at(3, 3, registered(2, 1, 100_000))])
+            .unwrap();
+
+        let resp = t.roots_history_json(4_900, 5_500, Some(5), None).unwrap();
+        let list = resp["roots"].as_array().unwrap();
+        assert_check_roots_in_range_invariants(list, 4_900);
+        let blocks: Vec<u64> = list
+            .iter()
+            .map(|r| r["to_lez_block_id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(blocks, vec![2]);
+        assert_eq!(list[0]["has_removal"], true);
+
+        // Non-contiguous overlap case: block 1 (t=5000, insert), block 2 (t=4000, slash,
+        // [4000, 4200]), block 3 (t=4200, insert, [4200, 5500]), block 4 (t=5500, insert).
+        // Query [4900, 5200] -> contiguous in_range includes block 2, cutoff drops block 1 -> [3,
+        // 2].
+        let mut t2 = zone();
+        t2.apply_block(1, 5_000, &[at(1, 1, registered(1, 0, 100_000))])
+            .unwrap();
+        t2.apply_block(2, 4_000, &[at_slash(2, 2, id(1), [0xD4; 32])])
+            .unwrap();
+        t2.apply_block(3, 4_200, &[at(3, 3, registered(2, 1, 100_000))])
+            .unwrap();
+        t2.apply_block(4, 5_500, &[at(4, 4, registered(3, 2, 100_000))])
+            .unwrap();
+        let resp2 = t2.roots_history_json(4_900, 5_200, Some(5), None).unwrap();
+        let list2 = resp2["roots"].as_array().unwrap();
+        assert_check_roots_in_range_invariants(list2, 4_900);
+        let blocks2: Vec<u64> = list2
+            .iter()
+            .map(|r| r["to_lez_block_id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(blocks2, vec![3, 2]);
     }
 }
